@@ -1996,3 +1996,68 @@ For more than 32 active neurons, the next batch continues from the F32 partial
 sum in L1. After all batches, the worker converts and writes its disjoint
 BF16 output region; no cross-thread output reduction is required.
 
+---
+
+### Why is MR=4 slower than F32, and AVX2 even slower than scalar?
+
+Yes, that is correct from the benchmark results. There are two concrete
+architectural reasons for both observations.
+
+#### 1. Why AVX2 is slower than scalar (`avx2 ns > scalar ns`)
+
+The AVX2 kernel in `ggml/src/ggml-iq3-cxs2.c:667-670` uses vector gather
+instructions:
+
+```c
+__m256i value_lo = _mm256_i32gather_epi32(&activation_lut[0][0], gather_lo, sizeof(int32_t));
+__m256i value_hi = _mm256_i32gather_epi32(&activation_lut[0][0], gather_hi, sizeof(int32_t));
+```
+
+- On modern x86 architectures (Intel Core and AMD Zen), `vpgatherdd` is
+  microcoded and decomposes into dozens of serialized micro-ops with
+  20–30 cycles of latency and very poor port throughput.
+- By contrast, the scalar implementation uses standard 1-cycle L1 loads and
+  ALU shifts:
+
+  ```c
+  const uint32_t index = (indices >> (2 * i)) & 3u;
+  const int32_t term = activation_lut[i][index];
+  dot += ((signs >> i) & 1u) ? -term : term;
+  ```
+
+  The CPU's out-of-order execution engine easily pipelines and unrolls this
+  scalar loop faster than the hardware gather can execute.
+- In addition, the AVX2 path pays overhead for horizontal vector reductions
+  (`_mm256_extracti128_si256` and 2x `_mm_hadd_epi32`) every 16 weights.
+
+#### 2. Why MR=4 is slower than F32 (`MR=4 ns > F32 ns`)
+
+- **Instruction density:**
+  - F32 `vec_dot` runs vectorized FMA (`vfmadd231ps`), executing 8 to 16
+    multiply-accumulates in 1 cycle with streaming contiguous memory access.
+  - IQ3_CXS2 MR=4 requires 2-bit index extraction (`(indices >> (2*i)) & 3`),
+    1-bit sign bit extraction, table lookups, integer accumulation, and
+    per-subblock FP dequantization/scaling. This requires ~10–15 instructions
+    per weight.
+- **Redundant table generation:**
+  - In `dna_iq3_cxs2_gemv_mr4_indirect_q8_0`, the `activation_lut[16][4]` is
+    currently rebuilt on the stack inside every 4-row group loop
+    (1024 × per token for $N_{\text{ff}} = 4096$) instead of being
+    precomputed once per token.
+- **Compute-bound vs. memory-bound crossover:**
+  - While IQ3_CXS2 saves DRAM bandwidth (3.2 bpw vs 32 bpw), in an in-cache
+    L1/L2 microbenchmark the compute overhead of bit-unpacking and LUT
+    gathering significantly exceeds the cost of raw FMA vector dot products.
+
+#### Key takeaway for DNA
+
+To make multi-row IQ3_CXS2 competitive with dense SIMD:
+
+1. **Eliminate `vpgatherdd`:** Replace vector gather with byte shuffle
+   (`_mm256_shuffle_epi8` / `pshufb`) by packing the 4 magnitude LUT entries
+   into 16-byte shuffle tables.
+2. **Hoist `activation_lut`:** Precompute the token activation tables once
+   upfront before dispatching across row groups.
+
+---
+
