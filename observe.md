@@ -1,0 +1,158 @@
+# Conversation: Residual Stream, KV Cache, and Parallel Thought Readout
+
+## Exchange 1
+
+### User
+
+A general question about transformer NN. You are in a llama.cpp directory but the code here is not relevant now.
+LLM can follow many parallel threads at the same time in their internal workspace (GWT). Are all those reflected in the residual stream and in the KV caches or not?
+Is some thought stream only visible after up projection?
+
+### Assistant
+
+Short answer:
+
+- **Residual stream:** Yes, for the **current token**. Every parallel thread that survives from one layer to the next at token $t$ must live in its residual stream (usually in superposition).
+- **KV cache:** **No, not all of them** - and conversely, past KV caches hold many threads that are **not** in the current token's residual stream.
+- **Up-projection:** No secret channel exists outside the residual stream, so a pure linear up-projection (`W_up * x`) cannot create information that wasn't already in the residual stream. However, a thread can appear to become "visible" only after up-projection (and especially after the nonlinearity/gating) for specific geometric and computational reasons.
+
+---
+
+#### 1. Residual stream vs. KV cache
+
+It helps to think of the transformer as having two different workspaces:
+
+- **The residual stream** is the **vertical** workspace (within one token, across layers). Attention and MLP blocks only read from it and add back to it. So in a standard transformer, no active thread at token $t$ can bypass it between layers.
+- **The KV cache** is the **horizontal** workspace (across tokens, from past to future). In a pure causal transformer, it is the *entire* persistent memory of past tokens. (Hybrid models with SSM/RNN/linear-attention layers also keep part of this cross-token state in a recurrent state.)
+
+Because the two are connected by learned projections (`W_K`, `W_V`, `W_Q`, `W_O`), they do not contain the same set of threads:
+
+1. **In the residual stream, NOT in a layer's KV cache:**
+   - Each layer's `W_K` and `W_V` are low-rank, lossy projections of the residual stream (even tighter under GQA/MQA, where fewer KV heads exist). Any direction lying in the null space of `W_K` and `W_V` at layer $l$ is invisible to future tokens at layer $l$.
+   - Some threads are only for the **current** token (for example, scratch computations used via `W_Q` to pull past info or pushed directly into the output logits). They never need to be stored in `K` or `V` (though a thread missing from layer $l$'s KV can still evolve in the residual stream and be written to KV at a later layer $l' > l$).
+2. **In the KV cache, NOT in the current token's residual stream:**
+   - Most information from earlier tokens sits dormant in past KV entries. It only enters the current token's residual stream when an attention head selects it and adds `W_O * V` in.
+3. **One extra subtlety (superposition):**
+   - Even when a thread *is* in the residual stream, it is usually not stored in a neat, dedicated dimension. Many parallel threads share the same $d_{\text{model}}$ space as nearly orthogonal directions (and sometimes non-linearly coupled combinations). So "present in the residual stream" does not mean "immediately readable along a single coordinate axis."
+
+*(As a quick caveat on the GWT metaphor: classic Global Workspace Theory emphasizes a narrow, globally broadcast bottleneck, whereas a transformer's residual stream and KV cache carry many weakly interacting parallel threads simultaneously in superposition.)*
+
+---
+
+#### 2. Is some thought stream only visible after up-projection?
+
+It depends on what you mean by "visible":
+
+1. **Information-theoretically: no.**
+   `W_up * x` is a linear readout from the (normalized) residual stream $x$ - just like `W_Q`, `W_K`, and `W_V`. A single coordinate of `W_up * x` is just a dot product with a fixed direction in the residual stream, so if a signal shows up linearly right after `W_up`, it was already linearly present along that direction in $x$.
+2. **As an isolated, legible feature: often yes.**
+   In the residual stream ($d_{\text{model}}$), coordinate axes are arbitrary and features are densely packed in superposition. `W_up` projects $x$ into a much wider space ($d_{\text{ff}}$, or much larger in MoEs), effectively acting like a bank of matched filters that unpacks tilted, entangled directions into dedicated hidden neurons. Because the MLP nonlinearity is applied elementwise, the neuron basis becomes privileged - so a thread that looked like unreadable noise across residual coordinates can suddenly "light up" as one or a few clean activations after `W_up` and the activation function. (That is also why Sparse Autoencoders work: they apply a learned, wide "up-projection" to the residual stream to reveal threads already encoded there.)
+3. **Computed *only* inside the MLP (genuinely not linearly visible before it): yes.**
+   Once you include the **nonlinearity / gating** (e.g., `SiLU(W_gate * x) * (W_up * x)` in SwiGLU), the MLP creates genuinely new conjunctive features ("A AND B", thresholds, gated lookups) that were *not* linearly readable from the residual stream alone.
+4. **Ephemeral MLP-only threads (lost at down-projection): yes.**
+   Going back out, `W_down` compresses the wide hidden vector back into $d_{\text{model}}$. Intermediate terms that cancel out or get folded into a coarser summary in `W_down` only ever exist cleanly inside that single layer's MLP (between up/gate and down projection) and are never individually stored in the residual stream or KV cache.
+
+**Summary mental model:** The residual stream holds all current-token threads in compressed superposition; `W_up`/`W_gate` + nonlinearity unpacks and combines them in a wide private scratchpad (some of which is compressed away by `W_down`); `W_K`/`W_V` selectively exports a lossy subset into the cross-token KV cache.
+
+---
+
+## Exchange 2
+
+### User
+
+So if I give the residual stream of a risky model, to a faithful model with the same residual stream encoding (finetuned version of the risky model), then it could print a summary of all parallel "thoughts" of a given point in time?
+Would I have to sample via forking?
+
+### Assistant
+
+It can give you a **partial, noisy readout** of prominent latent concepts, **not** a guaranteed complete summary of all parallel thoughts. This general idea is actually used in interpretability (e.g., Patchscopes, SelfIE, and Activation Oracles / LatentQA).
+
+---
+
+#### 1. Why it won't reliably print *all* parallel thoughts
+
+- **Single-vector snapshots are incomplete:** A residual stream vector $h_t^{(l)}$ only captures token $t$ at layer $l$. Earlier layers haven't formed later plans yet, later layers overwrite intermediate steps, and most cross-token information lives in past **KV caches**, not in $h_t^{(l)}$ alone.
+- **Weight and encoding drift:** Even if the faithful model is a finetune of the risky one (or vice versa), their residual spaces drift during training. Worse, if the risky behavior was introduced by finetuning, the risky model may encode a "thought" as a trigger direction for one of its *own* downstream MLP/attention circuits that the faithful model simply doesn't have - so the faithful model won't recognize what it means.
+- **Compression / readout bottleneck:** Many parallel threads sit in superposition at once. Pushing them through a single next-token bottleneck into English naturally drops quiet or background threads and keeps only the most salient ones. Also, not all internal computation is "English-like thoughts" - some of it is distributed scoring, routing, or conjunctive checks that don't summarize cleanly.
+- **Confabulation and missed signals:** Even an honest explainer model can fabricate plausible-sounding thoughts from hints in the prompt rather than faithfully reading the injected vector. Conversely, if a thought is spread across multiple layers/tokens, only computed nonlinearly inside an MLP, or obfuscated (e.g., if training penalized detectable activations), the explainer can miss it.
+- **Executing vs. describing:** If you simply inject a strong residual vector into the faithful model without training/prompting it strictly as an observer, it will often *act out* the thought (continue the risky intent) rather than *describe* it.
+
+---
+
+#### 2. Would you have to sample via forking?
+
+It depends on which kind of forking you mean - in practice, **both** often matter:
+
+1. **Forking the state / KV cache vs. injecting into a fresh prompt:**
+   - You **do not** have to fork the risky model's full KV cache. In standalone patching (Patchscopes / Activation Oracle style), you capture one or more vectors $h_t^{(l)}$ and drop them into a placeholder slot of a *fresh* prompt on the faithful model (e.g., `"Describe the active concepts here: [X]"`). This keeps the faithful model free of the risky prompt's framing/context, though it also hides cross-token information sitting in the KV cache.
+   - If you **do** fork the risky model's KV cache at token $t$ and switch to the faithful model to ask for a summary, the faithful model gets the cross-token context too - **but** it risks just rationalizing from the visible prefix text (instead of reading the hidden activations), inheriting adversarial framing from the context, and suffering from KV-space drift between the two models.
+   - Either way, you keep the risky model's run separate (read-only snapshot) so the inspection doesn't perturb the original trajectory.
+
+2. **Forking multiple stochastic/targeted samples (to recover parallel threads):**
+   - **Mostly yes, if you want recall.** A single greedy summary pass tends to collapse onto the 1-2 dominant threads - once the explainer writes down the first thought, autoregressive generation anchors the rest of the summary around it.
+   - Branching multiple forks from the same captured snapshot helps cover more ground:
+     - multiple sampled rollouts ($T > 0$) to catch different threads,
+     - multiple targeted question forks (instead of one open-ended "summarize everything"),
+     - multiple layer/token forks (since different threads peak at different layers and positions).
+
+Because of confabulation and collapse, interpretability work usually pairs explainer-model patching with **parallel, non-autoregressive readouts** (linear probes or SAEs, which inspect many directions simultaneously without one thread crowding out another) and **causal tests** (patching/ablating the suspected thought in the risky model to verify it actually matters).
+
+---
+
+## Exchange 3
+
+### User
+
+I mean the second forking option. Maybe even some kind of parallel inference where several streams are inferenced in batch.
+I have Plato's key, so the drift of residual space encoding is solved.
+But the missed signals and confabulation point is real. How can it be addressed. I could have a bunch of faithful explainers (multi version programming like, not identical copies) and query them all.
+
+### Assistant
+
+Batch-forking across **diverse explainer families** ("N-version programming" via Plato's Key) is a strong idea, and it directly helps with *uncorrelated* confabulation and single-model blind spots. It does **not**, however, solve *correlated* failures on its own - and naive voting will actually hurt your recall.
+
+#### 1. What N-version explainers solve (and what they still miss)
+
+**What gets better:**
+- **Independent confabulations cancel out:** When an activation is ambiguous, different model families with different pretraining priors tend to guess differently, whereas a strongly encoded real concept tends to recur across architectures.
+- **Fewer single-lineage blind spots:** A risky model that drifts away from - or learns to evade - one model's readout directions is less likely to hide cleanly across unrelated families simultaneously.
+
+**Where N-version explainers still have common-mode failures:**
+- **Plato's Key calibration blind spot (correlated misses):** Even with an orthogonal Procrustes rotation + global scale, Plato's Key only aligns the **shared geometry** captured by the calibration set (in the paper's factual transfer test, median transfer was 41% vs. 55% for self-swapping). Features outside the span of the calibration distribution still get rotated *somewhere*, just to an arbitrary direction in the recipient - so every explainer can miss the exact same non-shared or newly learned risky feature at once.
+- **Shared confabulation (correlated false positives):** Different LLMs still share web-derived priors and surface associations. Worse, if you fork the risky model's **prefix text / KV cache** into all explainers, they can all agree on the same plausible guess inferred from the text rather than from $h_t^{(l)}$.
+- **Loud-thread masking:** Asking N diverse models the same open-ended "summarize all thoughts" question often makes all N report the same 1-2 dominant threads and all N miss the quiet 3rd thread.
+- **The voting trap:** If 1 of 5 explainers catches a subtle risky thread, **majority voting throws away the exact signal you wanted**. Taking the raw **union** keeps it, but floods you with confabulations.
+
+---
+
+#### 2. How to fix confabulation and missed signals
+
+Think of your diverse explainer fleet as a **high-recall hypothesis generator**, paired with separate filters for precision and recall:
+
+1. **Use union + causal verification (fixes confabulation without killing rare catches):**
+   - Never rely on agreement alone as truth. Take the **union** of candidate threads (even 1-of-N reports) and run a **causal check** on the risky model: ablate or steer along the candidate concept direction (mapped back via the inverse key, or estimated directly in the donor) and check if the risky model's logits/behavior shift as predicted. Real threads move behavior; confabulations don't.
+   - Where full causal steering is tricky, at least check **counterfactual consistency**: verify that explainers report the thread vanishing when you run the risky model on a minimally edited prompt where that thought shouldn't apply.
+
+2. **Run matched blind and negative-control forks (fixes text-driven confabulation):**
+   - Include a **blank/control fork** in the same batch for each explainer (zero/mean vector, norm-matched random vector, or a benign control activation). Anything that still shows up on controls is prior/prompt confabulation.
+   - Include at least one **prefix-blind fork** (standalone patching with no risky prefix text or KV cache) so you can tell whether a report came from the activation itself rather than from the surrounding conversation.
+
+3. **Query the *difference*, not just the raw state (fixes loud-thread masking):**
+   - Raw $h_t^{(l)}$ is dominated by mundane context, syntax, and topic features. Batching an extra fork on $\Delta h = h_{\text{risky}} - h_{\text{benign/base}}$ (or steering with $\alpha \Delta h$) strips out the loud shared background and surfaces what is *uniquely* active in the risky run.
+
+4. **Iterative "peeling" (fixes quiet parallel threads):**
+   - Once explainers identify loud threads $A, B$, roughly project out (suppress) those directions from $h_t^{(l)}$ and re-run the batch on the remainder to see if quieter threads emerge. (Because of superposition, treat peeled readouts as leads to verify causally rather than a clean decomposition.)
+
+5. **Diversify the *forks*, not just the *models*:**
+   - Inside your parallel batch, vary:
+     - **targeted probe questions** (specific threat hypotheses, suppressed alternatives, hidden goals, entities) rather than only open-ended summaries,
+     - **layers and token positions** (different threads peak at different depths and positions),
+     - **one same-lineage explainer** alongside cross-family ones (a faithful checkpoint sharing the exact pre-drift weights can catch idiosyncratic directions that cross-family Procrustes rotates poorly).
+
+6. **Guard the Plato's Key blind spot:**
+   - Build the calibration set broadly (not just benign factual prompts), check how much energy of $h_t^{(l)}$ lies **outside** the calibration subspace (high out-of-subspace energy flags that Plato's Key is rotating blindly), and backstop the explainer fleet with **non-autoregressive** checks (linear probes / SAEs / behavioral rollout forks on the risky model itself).
+
+**Clean pipeline shape:**
+`Diverse batch forks (models x layers x questions x diff-vectors x peeling)` -> **Union** of candidate thoughts -> **Control subtraction** (blind + negative controls) -> **Causal / counterfactual check** on the risky model.
+
+That turns N-version programming from a brittle majority vote into something much closer to a real detector: high recall in stage 1, low confabulation in stage 2.
