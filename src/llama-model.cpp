@@ -1697,9 +1697,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    // load_mode is already forced to mmap when DNA is on; if the platform/device demoted
-    // it to none above, that is now a hard error.
-    if (!ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_MMAP) {
+    // DNA needs mmap-backed host weights; other callers may continue without mmap.
+    if (params.dna && !ml.use_mmap) {
         throw std::runtime_error("mmap mode requested but mmap is not available");
     }
 
@@ -3563,6 +3562,7 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.dna                         =*/ false,
     };
 
     return result;
