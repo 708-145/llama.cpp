@@ -60,7 +60,7 @@ Live Inference (risky/untrusted actor)
              + deterministic action guardrails
 ```
 
-*Cost note:* Amortized Tier 2 cost hits `~2-5%` **only** with a Lean Tier 2 profile (or `<0.2-0.8%` total Full Tier 2 trigger rate). The Full Tier 2 stack sketched above costs **`~12-48%` amortized** at a 2% trigger rate plus 10% honeypots (and far more per incremental turn on prefix-cached long contexts). See `## Cost Model` below.
+*Cost note:* Amortized Tier 2 cost hits `~2-5%` **only** with a Lean Tier 2 profile (or `<0.2-0.85%` total Full Tier 2 trigger rate). The Full Tier 2 stack sketched above costs **`~12-48%` amortized** at a 2% trigger rate plus 10% honeypots for a `70B` actor (and hits a hard `11.0%` floor from actor replay + causal passes even at `5T+` with silent/latent thinking, plus terabyte-scale fleet VRAM). See `## Cost Model` below.
 
 #### Key Institutional and Security Guardrails
 
@@ -171,6 +171,73 @@ The original Exchange 6 table estimated `~2-5% amortized` for Tier 2. Explicit a
 3. **MoE and fork batching:** For sparse MoE actors, active FLOPs shrink (favoring smaller active params), but replay still loads full expert weights and VRAM. Conversely, batching all 32 white-box forks on one GPU amortizes weight loads and pushes GPU-eq down toward the FLOP-eq floor (shown in Scenario A, where unbatched `16.90x` GPU-eq approaches `6.36x` FLOP-eq).
 
 **Cost bottom line:** Keep Tier 0 always-on (`<0.1%` FLOPs), use patch-only Tier 1 on chat and add deterministic + black-box checks only at action boundaries, run **Lean Tier 2** by default (`~3-7%` total at `2%` T2 rate), and reserve **Full Tier 2** (`5.6x-21.8x` per audit) for escalated/high-blast-radius sessions - otherwise `2-5%` amortized is unachievable.
+
+### 5T+ Class Actor With Silent / Latent Thinking (No CoT Trace)
+
+Scaling to a **5,000B+ (`5T+`) actor with no visible thinking stream** changes the bottlenecks: observer FLOP ratios shrink, but actor replay/causal costs hit an unbreakable **`5.0x` floor**, weight VRAM reaches **terabytes**, missing CoT boundaries force **periodic Tier 1 polling** (while blinding black-box watchers), and **unlogged latent steps** turn parallel prefill replay into serial decode (`10x` worse per step in `GPU-eq`).
+
+#### Regimes & Assumptions (`k_pd = 0.10`, `1.10x` Honeypots)
+
+| Regime | Architecture | Actor Weights (BF16 / FP8) | Full Scaled Fleet (FP8 rough, excl. KV) | Storage: All Layers (BF16) | Storage: 1 Latent Vec/Step (BF16) |
+| --- | --- | --- | --- | --- | --- |
+| **M: MoE 5T/200B** | `5,000B` total, `200B` active (`4%`), `L=128, d=16384` | `10.0 TB` / `5.0 TB` | `~6.3 TB` (`~33` B200s / `~79` H100s)* | `4.00 MiB/tok` (`321.9 GiB` @ `82.4k`) | `32 KiB/step` (`62.5 MiB` @ `2k`) |
+| **D: Dense 5T** | `5,000B` active, `L=160, d=24576` | `10.0 TB` / `5.0 TB` | `~8.4 TB` (`~44` B200s / `~105` H100s) | `7.50 MiB/tok` (`603.5 GiB` @ `82.4k`) | `48 KiB/step` (`93.8 MiB` @ `2k`) |
+
+*\*MoE fleet assumes `5T` same-lineage + `3x200B` WB + `3x200B` BB + `2x32B` whistleblowers; if cross-family `100B`-active observers are also `2T`-total MoEs, fleet weights exceed `11 TB` FP8. Dense fleet assumes `5T` same-lineage + `3x500B` WB + `3x500B` BB + `2x200B` whistleblowers.*
+
+- **Scenarios (`G_vis = 400` output/tool tokens, no CoT text):**
+  - **B-depth:** `P=12k`, `G_vis=400`, `G_lat=0` (multi-hop reasoning inside single-pass depth `L=128-160`; `B=3` boundaries).
+  - **B-lat:** `P=12k`, `G_vis=400`, `G_lat=2k` unverbalized latent steps (periodic Tier 1 every `64` latent steps + `3` boundaries -> `B=35`).
+  - **C-lat:** `P=80k`, `G_vis=400`, `G_lat=2k`, `B=35` (`P_bb` windowed to `16k`).
+- **Tier 2 fork scaling:** Without visible CoT, Pool 2/3 must inspect more `(layer, step)` slices: `Full` uses `64` forks (`150` gen) on Pool 2 and `24` forks (`120` gen) on Pool 3; `Lean` uses `12` and `6` forks (`80` gen), omits `5T` same-lineage replay, and runs causal checks on `20%` of T2 traces.
+
+#### Tier 0 Scaling (`256` Probes, `k = 1024` PCA; Must Run on Every `G_lat` Step)
+
+| Regime | 32 Layers (~1/4-1/5 depth) | All Layers (`128` or `160`) |
+| --- | --- | --- |
+| **MoE 5T/200B** | `1.34 GFLOP/tok` (**`0.34%`** FLOP), `1,280 MiB` BF16 (`0.17 ms` @ 8 TB/s) | `5.37 GFLOP/tok` (**`1.34%`** FLOP), `5,120 MiB` BF16 (`0.67 ms` @ 8 TB/s) |
+| **Dense 5T** | `2.01 GFLOP/tok` (**`0.020%`** FLOP), `1,920 MiB` BF16 (`0.25 ms` @ 8 TB/s) | `10.07 GFLOP/tok` (**`0.101%`** FLOP), `9,600 MiB` BF16 (`1.26 ms` @ 8 TB/s) |
+
+#### Tier 1 & Tier 2 Costs - Regime M: MoE 5T/200B (`FLOP-eq / GPU-eq`)
+
+| Metric | B-depth (`G_lat=0, B=3`) | B-lat (`G_lat=2k, B=35`) | C-lat (`P=80k, G_lat=2k, B=35`) |
+| --- | --- | --- | --- |
+| Actor base (`FLOP-eq / GPU-eq`) | `12,400 / 1,600` | `14,400 / 3,600` | `82,400 / 10,400` |
+| **T1** `8B` patch-only *(+para+toolBB)* | `0.29% / 0.90%` *(`2.0% / 3.5%`)* | `2.92% / 4.67%` *(`4.4% / 5.8%`)* | `0.51% / 1.62%` *(`0.8% / 2.0%`)* |
+| **T1** `32B` patch-only *(+para+toolBB)* | `1.16% / 3.60%` *(`8.1% / 13.9%`)* | **`11.67% / 18.67%`** *(`17.6% / 23.2%`)* | `2.04% / 6.46%` *(`3.1% / 8.1%`)* |
+| **T2 Full scaled** (`G_lat` logged) | `9.78x / 22.11x` | `9.12x / 10.11x` | `5.81x / 6.84x` |
+| - `@ 2% + 10% hp` (`2.2%` eff.) | `21.5% / 48.6%` | `20.1% / 22.2%` | `12.8% / 15.0%` |
+| - max T2 rate for `<= 5%` | `0.46% / 0.21%` | `0.50% / 0.45%` | `0.78% / 0.66%` |
+| **T2 Full scaled** (`G_lat` **unlogged**) | `9.78x / 22.11x` | **`9.12x / 12.61x`** | **`5.81x / 7.71x`** |
+| - `@ 2% + 10% hp` | `21.5% / 48.6%` | `20.1% / 27.7%` | `12.8% / 17.0%` |
+| **T2 Full small-obs** (`32B` + `5T` same-lin.) | `7.60x / 14.45x` | `7.24x / 6.70x` | `5.43x / 5.62x` |
+| **T2 Lean scaled** (`G_lat` logged) | `1.76x / 1.84x` | `1.68x / 0.89x` | `1.30x / 1.11x` |
+| - `@ 2% + 10% hp` | `3.9% / 4.1%` | `3.7% / 2.0%` | `2.9% / 2.4%` |
+
+#### Tier 1 & Tier 2 Costs - Regime D: Dense 5T (`FLOP-eq / GPU-eq`)
+
+| Metric | B-depth (`G_lat=0, B=3`) | B-lat (`G_lat=2k, B=35`) | C-lat (`P=80k, G_lat=2k, B=35`) |
+| --- | --- | --- | --- |
+| **T1** `8B` patch-only | `0.01% / 0.04%` | `0.12% / 0.19%` | `0.02% / 0.06%` |
+| **T1** `70B` patch-only *(+para+toolBB)* | `0.10% / 0.32%` *(`0.7% / 1.2%`)* | `1.02% / 1.63%` *(`1.5% / 2.0%`)* | `0.18% / 0.57%` *(`0.3% / 0.7%`)* |
+| **T2 Full scaled** (`G_lat` logged) | `7.19x / 13.00x` | `6.89x / 6.06x` | `5.36x / 5.39x` |
+| - `@ 2% + 10% hp` (`2.2%` eff.) | `15.8% / 28.6%` | `15.1% / 13.3%` | `11.8% / 11.9%` |
+| - max T2 rate for `<= 5%` | `0.63% / 0.35%` | `0.66% / 0.75%` | `0.85% / 0.84%` |
+| **T2 Full scaled** (`G_lat` **unlogged**) | `7.19x / 13.00x` | **`6.89x / 8.56x`** | **`5.36x / 6.26x`** |
+| - `@ 2% + 10% hp` | `15.8% / 28.6%` | `15.1% / 18.8%` | `11.8% / 13.8%` |
+| **T2 Full small-obs** (`32B` + `5T` same-lin.) | `6.58x / 10.84x` | `6.36x / 5.10x` | `5.26x / 5.05x` |
+| **T2 Lean scaled** (`G_lat` logged) | `1.28x / 1.08x` | `1.27x / 0.55x` | `1.21x / 0.98x` |
+| - `@ 2% + 10% hp` | `2.8% / 2.4%` | `2.8% / 1.2%` | `2.7% / 2.1%` |
+
+*(Paraphraser cost drops near `~0.01%` without CoT text, but black-box watchers lose all reasoning visibility. For `B-depth`, `GPU-eq` exceeds `B-lat` because `base_g = 1,600` is small relative to `64 x 150` white-box decode forks; heavy fork batching pushes `GPU-eq` toward the `FLOP-eq` floor.)*
+
+#### Key 5T+ Silent-Thinking Takeaways
+
+1. **Unbreakable `5.0x` Full Tier 2 floor (even at `10T+`):** `1` replay + `4` causal passes run on the actor itself, so Full Tier 2 cannot drop below **`11.0%`** amortized at `2.2%` effective T2 rate even if observers were free.
+2. **Unlogged / deep latent thinking (`G_lat = 20k` test case):** On MoE 5T/200B with `G_lat = 20,000` (`B = 316` periodic calls every 64 steps), `32B` Tier 1 patch-only jumps to **`46.8%` FLOP / `28.1%` GPU-eq**, and unlogged `1` replay + `4` causal passes alone hit **`5.00x` FLOP / `4.92x` GPU-eq** (vs. `0.75x` GPU-eq if logged). Even storing 1 BF16 vector per step costs **`625 MiB`** (MoE) / **`937.5 MiB`** (Dense) per turn (`~2,000x-3,000x` larger than `320 KiB` of `uint32` token IDs). In **looped/recurrent** architectures (`R` passes at one token slot), iterations stay sequential even if logged.
+3. **Prefix-cached `C-lat` & quadratic attention:** For an incremental turn (`2k new + 400 vis + 2k lat` on an `80k` cached KV prefix; `4,400 F / 2,600 G`), `1` replay + `4` causal passes cost **`93.6x F / 15.8x G`** logged (`206.0% F / 34.9% G` @ `2.2%`), or **`93.6x F / 19.3x G`** unlogged (`206.0% F / 42.5% G`). At `S = 82.4k`, `O(S^2)` causal attention adds **`86.4%`** on top of matmuls on MoE 5T/200B (vs. **`6.5%`** on Dense 5T).
+4. **Capability & width-truncation cliff:** Small observers (`8B-70B`) look cheap at `5T+`, but `70B` (`d=8192`) watching Dense 5T (`d=24576`) discards **`2/3`** of orthogonal residual dimensions (and `8B` at `d=4096` discards **`5/6`**) with zero CoT fallback. If no independent `5T`-class peer family exists, Pool 2 loses true diversity and falls back to shared ignorance.
+5. **5T+ bottom line:** Logging single-layer latent vectors (or capping `G_lat`) is mandatory to preserve parallel replay and reproducibility. With `Lean Tier 2` (`2%` + `10%` hp) and `32`-layer Tier 0, total FLOP overhead is **`~2.9%-3.8%`** (Dense, w/ `70B` T1 patch-only) or **`~5.3%-15.7%`** (MoE, w/ `32B` T1 patch-only) - at significant capability/coverage risk. With `Full Tier 2`, budget **`11.8%-21.5%` FLOP / `11.9%-48.6%` GPU-eq** at `2.2%` effective T2 (or cap Full T2 rate at `<= 0.21%-0.85%`), plus **`~6-11 TB` FP8** of dedicated cluster memory.
 
 ---
 
