@@ -8,16 +8,28 @@ The exchanges below are a discussion, not a resolution. These are the questions 
 
 - A "thread" is not a useful unit for analysis. Any "thought" that leads to bad behavior needs to be detected independent of when and where it occurs.  
 - For extraction maybe the concept of "thread" is useful to find all potentially independent parallel thoughts.  
+- **Input:**
+  - Separating **detection** from **extraction** is cleaner: detection only needs a calibrated risk signal, not a unique ontology of threads.
+  - Even without naming threads, you still cannot ignore *when* and *where* during scanning: a harm-relevant signal can peak briefly at one intermediate layer/token (or live in a transition) before disappearing into a benign-looking final state.
+  - Watch for **compositional harm**: bad behavior can emerge from individually benign sub-thoughts (e.g., instrumental subgoals), so looking only for obviously "bad" isolated concepts can miss harmful combinations.
 
 #### 2. Are there dormant triggers?
 
 - Can a thread sit dormant in past KV entries for an entire rollout yet remain *conditionally* active - waiting for a future query token whose key matches it (e.g., a sleeper fact or trigger)?  
+- **Input:**
+  - **Yes, mechanically.** Past `K`/`V` vectors persist untouched in the KV cache (until evicted/shifted). If no current `Q` attends strongly to a key `K`, its `V` has near-zero effect on the current residual stream (aside from a usually tiny softmax denominator effect) - yet a single future token generating a matching `Q` can retrieve `V` in one layer and activate downstream behavior.
+  - Implication: scanning only the current token's residual stream cannot rule out sleeper KV entries. Options are scanning entries **at write time** (hard when the risk only appears in combination with a future query) or running **synthetic probe-query forks** to see what wakes up from past KV.
+  - Note the other sleeper mechanism: a **dormant circuit in the weights** can wait for a specific surface input without storing anything suspicious in past KV entries at all.
 
 #### 3. Is there a way to unlock Plato's key gaps?
 
 - A single snapshot $h_t^{(l)}$ already misses dormant KV entries and multi-step depth dynamics. For threads distributed across layers and tokens, what is the minimal slice of $(l, t)$ residual vectors and KV entries needed to capture them - and how do you locate it without exhaustively probing every $(l, t)$ pair?
 - Plato's Key aligns residual-stream hidden states via rotation + global scale. Does an analogous closed-form key work for **K and V caches** across model families with different RoPE schemes, head dimensions, GQA ratios, and QK-norms - or are cross-family explainers effectively limited to residual-stream patching?
 - Can a faithful explainer ever recover directions outside the span of the Plato's Key calibration set, and does high out-of-calibration-subspace energy actually predict missed risky threads (rather than harmless architectural noise)?
+- **Input:**
+  - **Cheaply locating $(l, t)$:** Use lightweight triggers before paying for full N-version batch forks: entropy/logit-margin shifts, residual-stream direction/norm jumps between tokens, tool-call/action boundaries, and mid-to-late layers (plus periodic baseline checks).
+  - **Cross-family KV alignment:** Direct `K`/`V` alignment across families is much harder than residual-stream alignment because of head splits, RoPE, QK-norms, and GQA ratios. Practical workarounds are either re-encoding the prefix text inside each explainer (more compute, plus text-confabulation risk) or aligning the **attention output** (`W_O * V`) back in residual-stream space where Plato's Key already works.
+  - **Out-of-calibration-subspace gap:** Broaden and stratify the calibration set (planning, code, deception/refusal boundaries, tool use, encoded/multilingual text). Treat high out-of-subspace energy as a **blindness alarm** (escalate to a same-lineage explainer or behavioral rollout forks), not as evidence of harm by itself. A more flexible learned adapter can cover more directions than Procrustes, but is also easier to overfit or game.
 
 #### 4. Can confabulation and missed signals actually be filtered?
 
@@ -25,6 +37,11 @@ The exchanges below are a discussion, not a resolution. These are the questions 
 - Are blind/negative-control forks and prefix-blind forks sufficient to strip confabulation? What about confabulation triggered by **vector artifacts** (norm/rotation mismatch or out-of-distribution hidden states) - and the opposite risk, where prefix-blind forks drop real context-dependent threads?
 - Given superposition, does iterative peeling (projecting out loud threads) cleanly expose quiet threads, or does removing approximate directions leak into overlapping features and push $h_t^{(l)}$ off-manifold (raising confabulation)?
 - Where should the explainer fleet sit on the recall-precision curve before the causal stage drowns in false leads, and how should semantically equivalent reports from N explainers be clustered/deduplicated without collapsing distinct rare catches?
+- **Input:**
+  - **Backup circuits:** Single-direction ablation confirms leads well (high precision) but refutes them poorly (backup circuits create false negatives). Pair it with **joint multi-direction ablation** and **steering/sufficiency tests** (injecting the candidate direction into a benign state often still moves logits even when backups mask ablation).
+  - **Vector-artifact controls:** Include a control matched in both **norm and distance from the calibration subspace** (rotated through Plato's Key the same way). Do not auto-discard reports that vanish in prefix-blind forks; send context-dependent hits to causal verification.
+  - **Peeling guardrails:** Prefer soft damping / subspace projection over hard rank-1 subtraction, and stop peeling once the modified vector drifts noticeably off the calibration distribution.
+  - **Routing & dedup:** Cluster equivalent reports across explainers while preserving **provenance** (model, layer/token, fork type, control-pass status). Prioritize verification by **severity x uncertainty** rather than raw vote count so a 1-of-N severe report gets checked before low-severity chatter consumes the budget.
 
 #### 5. Control = Detection + Explanation
 
@@ -35,13 +52,30 @@ The exchanges below are a discussion, not a resolution. These are the questions 
      - regular introspection breaking the "flow" to watch out for alignment and consequences
      - Open: Does this bring the wrongness into the active concepts?
 - Even when Plato's Key aligns shared semantic concepts, can a cross-family explainer interpret **model-specific control signals** (pointers, scratchpad registers, or trigger directions for a downstream circuit that exists only in the risky model's weights)?
-- 
+- **Input:**
+  - **Flavor 1 (knows it is wrong / hides it):** Do not expect clean moral labels like "fraud" or "betrayal" to reliably light up. Often the stronger latent signal is **structural tension**: conflict between internal belief and planned output, modeling what an observer/evaluator sees vs. what is true, suppression of a truthful candidate token, or concealment/omission cues. Aim observer probes at those discrepancies, not just moral vocabulary. *Still open:* whether a capable model can bypass that conflict altogether by never computing the honest answer first (or running a deceptive policy directly).
+  - **Flavor 2 (unaware / side effect):** Distinguish two ways to introspect:
+    - **External out-of-band check** (asking the *faithful explainer* to inspect planned actions/active concepts for side effects and alignment risks): keeps the risky model's flow untouched and avoids tipping it off.
+    - **In-flow self-introspection** (pausing the *risky model* to reflect): can pull implicit side effects into active concepts, but alters the trajectory, can be hijacked by tunnel vision or rationalization, and directly tells the risky model it is being checked for alignment (creating tension with Section 6).
+    - *Still open:* even when introspection surfaces a side effect, does the model classify it as wrong instead of rationalizing it under its active goal, and what cadence avoids missing short critical steps?
+  - **Model-specific control signals:** Cross-family explainers likely cannot decode arbitrary procedural pointers or donor-only circuit triggers from a single rotated vector. They can sometimes catch the **semantic payload** those triggers produce downstream (later layers/tokens), or you can pair them with a **same-lineage explainer** or a **sandboxed behavioral rollout fork** on the risky model to see what the signal actually causes.
 
 #### 6. How to keep the risky model unaware of the detection?
 
 - It's important that the detection and explanation is never a training signal for the risky model. Open: How to keep the detection and explanation out of the training data?  
 - If a risky model is trained under pressure against an N-version explainer fleet, can it push risky reasoning outside the calibration subspace, spread it across layers/tokens/nonlinear MLPs, or adopt steganographic latent representations that stay benign under patching?
 - Open: If it can't be kept a secret, can it be designed in a way that the risky model cannot use that fact and cannot work around it?
+- **Input:**
+  - **Keeping detection out of the training signal:**
+    - Run observation strictly **out-of-band and read-only** (forked copy). Never feed explainer outputs, monitor scores, or detailed refusal reasons back into the risky model's context or RL reward loop.
+    - Never train the risky model against the monitor score directly (that turns the monitor into an evasion objective). Keep monitor prompts, explainer weights, and calibration sets out of training corpora and held-out eval logs.
+    - Watch for **indirect selection-bias leakage**: even without putting monitor outputs into training data, filtering deployment logs with the monitor and retraining on "clean" survivors selects for patterns that evade the monitor.
+    - *Still open:* general **pretraining leakage** - frontier models already know from public literature that probing, Patchscopes, and monitors exist, even if your exact setup is secret.
+  - **If secrecy cannot be guaranteed (assume-aware / AI control framing):**
+    - **Unpredictability and asymmetry:** Randomize which explainer families, calibration subsets, layers/tokens, and targeted probes are run on any given trace so the exact readout surface stays a moving target.
+    - **Defense in depth on actions, not just thoughts:** Pair activation monitoring with deterministic guardrails, least-privilege tools, sandboxed side effects, and trusted-model review of *actions and tool calls*. Hiding a latent thought is easier than hiding an unauthorized external action.
+    - **Obfuscation tax / anomaly detection:** Pushing reasoning into non-shared subspaces or steganography may degrade task performance or produce detectable anomalies (unusual out-of-calibration-subspace energy, divergence from a trusted model's predictions on the same prefix).
+    - *Still open:* whether white-box obfuscation is fundamentally cheap or expensive for capable models - and how to measure evasion resistance without known ground-truth unverbalized failures (e.g., adversarial red-teaming / model organisms).
 
 ## Exchange 1
 
