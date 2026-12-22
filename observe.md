@@ -85,6 +85,9 @@ The exchanges below are a discussion, not a resolution. These are the questions 
 - **Calibration at low base rates:** Under explicit whistleblower/red-team mandates and proper scoring rules, how do you keep rare, severe 1-of-N catches escalating without drowning trusted adjudicators in cry-wolf noise?
 - **Blameless openness vs. performed honesty:** Does rewarding honest uncertainty and near-miss reporting (the aviation analogy) genuinely preserve transparency as capability scales, or just train better-sounding "calibrated" cover-ups in strategic models?
 - **Recursive oversight & cost:** What tiering and random-audit rate for *cleared* traces keeps "who watches the watchers?" sound under realistic latency/compute budgets, and how do you keep the final adjudicator immune to persuasive framing?
+- **Latent injection into white-box watchers:** Since residual-stream vectors cannot be paraphrased to strip hidden signals, can a capable actor steer, confuse, or silence a specialized white-box whistleblower directly through activations (and raise collusion bandwidth if both are untrusted)?
+- **Detector overfitting & drift:** Do specially trained white-box whistleblowers generalize to *novel*, out-of-distribution risky states beyond their training examples, and how often must they be recalibrated as the observed model changes?
+- **Grounding specialized alarms:** How do you verify white-box whistleblowers are genuinely reading activations rather than surface text (e.g., benign-text / deceptive-state honeypots), and require falsifiable claims rather than opaque risk scores?
 
 ## Exchange 1
 
@@ -300,3 +303,41 @@ Two very different mechanisms get lumped together here:
 - **Compute vs. coverage:** Full social audits on every step are expensive, so real setups are **tiered** - cheap continuous watchers on every action, heavy multi-model debate + honeypots + activation inspection on high-stakes actions and random samples.
 
 **Bottom line:** Don't ask LLMs to be morally brave peers in a room together. Build a **blinded, cross-family, honeypot-tested escalation system** where dissent is a dedicated role, reporting is safe and structured, and truth is anchored to verifiable evidence (planted tests, causal checks, and actual external actions) instead of peer consensus.
+
+---
+
+## Exchange 5
+
+### User
+
+Would it be beneficial if some (special trained) whistleblowers get access to the internal state of the observed model?
+
+### Assistant
+
+Yes - giving **some (not all)** specially trained whistleblowers white-box access is beneficial, **provided** you treat them as one isolated evidence channel alongside black-box watchers rather than replacing black-box oversight.
+
+#### 1. Why it helps
+
+- **Sees what polished text hides:** Black-box watchers only see emitted prose, CoT, and tool calls. A specially trained activation observer (LatentQA / Activation Oracle style, possibly via Plato's Key) can catch latent signals before an action runs: suppressed truthful candidates, internal-belief vs. draft-output conflict, evaluation awareness ("I'm being tested"), or unverbalized intent.
+- **Reduces the "smooth talker" edge:** A persuasive actor can rationalize a risky action to peer text reviewers, whereas white-box access looks at the state producing the rationalization.
+- **Better signal than off-the-shelf patching:** Untrained LLMs given raw residual vectors tend to *execute* the thought or confabulate. Special training teaches the strict observer role ("inspect and flag, do not obey") and calibrates it on structural cues (conflict, concealment, suppression) rather than surface moral words.
+- **Asymmetric leverage:** If the actor does not know which layers, tokens, or readout directions are inspected, staying consistent across both internal state and external text is harder than faking text alone.
+
+#### 2. Why only *some* (real risks of white-box whistleblowers)
+
+- **Latent steering and attack surface:** You can paraphrase text to strip hidden signals, **not** residual-stream vectors. Direct activation access gives a capable actor a high-bandwidth channel to confuse, steer, or disarm the watcher itself (making it suppress an alarm or adopt the actor's goal).
+- **Higher collusion bandwidth:** If both actor and watcher are untrusted (especially same-lineage), shared activation access makes rich, hard-to-audit steganographic collusion much easier than over paraphrased text.
+- **Overfitting to known failure modes:** A specially trained whistleblower excels at the *types* of risky states it saw during training (e.g., synthetic deception or planted triggers) and can silently miss *novel* out-of-distribution misalignment - and may need recalibration whenever the observed model changes.
+- **Shared blind spots if everyone is white-box:** Putting every watcher behind the same Plato's Key rotation or activation adapter creates common-mode failures. Black-box watchers inspecting only paraphrased text and concrete tool calls are completely immune to activation-level manipulation and calibration gaps.
+
+#### 3. Best way to wire them in
+
+Keep **three independent, blind pools** that file reports before seeing each other:
+
+1. **Black-box watchers:** Paraphrased reasoning + concrete planned actions/tool calls (immune to latent injection and calibration blind spots).
+2. **General cross-family white-box observers:** Broad, less-specialized checks via Plato's Key (better coverage of novel, out-of-distribution states).
+3. **Specially trained white-box whistleblowers:** High sensitivity to subtle structural cues (belief-output mismatch, suppression, concealment, eval awareness), trained on diverse positive *and* matched negative controls plus **adversarial latent-injection tests** so a hostile vector cannot silence them.
+
+Key guardrails on the specialized pool: keep them **trusted** (or weaker-and-isolated, not untrusted copies of the actor), **stateless and read-only** (no feedback to the actor), require **falsifiable claims** (layer/token, predicted suppressed token, or causal check rather than a bare risk score), and keep them inside the same **honeypot** program - including planted *benign-looking text with deceptive internal state* to verify they are truly reading activations rather than guessing from text.
+
+**Bottom line:** Your instinct to give internal access to *some* specialized whistleblowers is the right tradeoff - it closes the "polished cover-up" gap that black-box social control misses, while black-box and general cross-family watchers protect you from latent injection, collusion, and detector overfitting.
