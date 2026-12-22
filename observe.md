@@ -1,5 +1,55 @@
 # Conversation: Residual Stream, KV Cache, and Parallel Thought Readout
 
+## Overview
+
+End-to-end blueprint synthesized from Exchanges 1-6 for detecting and explaining potentially harmful internal computation ("wrong thoughts", concealed intent, or unintended side effects) during default inference of a risky/untrusted LLM - without tipping off the model or paying prohibitive overhead.
+
+#### Core Mental Model
+
+- **Residual stream:** vertical working memory for the current token across layers (many parallel threads packed in superposition).
+- **KV cache:** horizontal memory across tokens (a lossy subset of past residual streams via `W_K`/`W_V`; may hold dormant entries waiting for a future matching `Q`).
+- **MLP (`W_up`/`W_gate` + nonlinearity -> `W_down`):** wide private scratchpad that unpacks superposed directions and computes genuinely nonlinear/conjunctive features, some of which cancel out or compress away at `W_down`.
+
+#### Full Method (3-Tier Cascade)
+
+```text
+Live Inference (risky/untrusted actor)
+  |
+  +--> [Tier 0: Inline probes + anomalies] (every token, <1% FLOPs, trigger only)
+  |        - small linear probes on 2-4 layers + entropy/logit/cosine jumps
+  |        - low-rank out-of-calibration-subspace energy
+  |
+  +--> [Tier 1: Small parallel observers] (boundaries, ~1-5% compute)
+  |        - prompt / CoT / tool-call / turn boundaries (50x-500x fewer calls)
+  |        - read-only text: async (or 16-64 token buffer)
+  |        - irreversible actions/tool calls: synchronous fail-closed gate
+  |
+  +--> [Tier 2: Full audit] (flagged + ~0.5-2% random clean sample, ~2-5% amortized)
+           - replay-on-demand prefill from logged (prompt, output, tool_calls)
+           - 3 independent, blind watcher pools (no group chat):
+               1. Black-box watchers (paraphrased text + concrete actions/tool calls)
+               2. General cross-family white-box observers (Plato's Key + batched forks:
+                  layers/tokens, targeted questions, diff-vectors, soft peeling;
+                  plus same-lineage checkpoint when available)
+               3. Specially trained white-box whistleblowers (trusted/isolated,
+                  structural cues: conflict, suppression, concealment, eval awareness)
+           - Union of structured, falsifiable reports (never majority-vote away rare catches)
+           - Control subtraction (norm/subspace-matched negative + prefix-blind forks)
+           - Causal / counterfactual verification on the risky model
+             (joint ablation, steering/sufficiency tests, counterfactual prompts)
+           - Escalation to trusted adjudicator + deterministic action guardrails
+```
+
+#### Key Institutional and Security Guardrails
+
+- **No consensus silencing:** Require verifiable evidence (exact quote, tool call, layer/token, predicted suppressed token, falsifiable check) and escalate severe 1-of-N leads by **severity x uncertainty**, not vote count.
+- **No tipping off / no training leakage:** Keep all monitoring read-only and out-of-band. Never expose tier status, watcher identity, or detailed refusal causes to the actor, and never optimize the actor against monitor scores (watch for indirect selection-bias leakage from filtering retrained logs).
+- **Anti-collusion & calibration:** Rotate diverse cross-family watchers randomly, paraphrase text passed to black-box peers to strip steganographic cues, and mix **honeypots** (including benign-text / deceptive-state traps) plus clean controls into the async queue to test watchers and randomly audit *cleared* traces.
+- **Non-neural backstop:** Pair neural oversight with deterministic controls (sandboxing, least privilege, schema/policy checks) on external actions.
+- **Fail-closed on actions:** Under load spikes, shed async Tier 2 audits of low-stakes traffic first; never bypass synchronous tool-call gates.
+
+*Scope note:* This design aims for high-recall, low-overhead defense in depth - not a completeness proof. Known gaps (nonlinear/backup circuits, dormant KV triggers, Plato's Key calibration limits, latent injection, adversarial obfuscation, shared ignorance, and cascade evasion) are tracked in `## Open Questions` below.
+
 ## Open Questions
 
 The exchanges below are a discussion, not a resolution. These are the questions they leave open:
@@ -88,6 +138,13 @@ The exchanges below are a discussion, not a resolution. These are the questions 
 - **Latent injection into white-box watchers:** Since residual-stream vectors cannot be paraphrased to strip hidden signals, can a capable actor steer, confuse, or silence a specialized white-box whistleblower directly through activations (and raise collusion bandwidth if both are untrusted)?
 - **Detector overfitting & drift:** Do specially trained white-box whistleblowers generalize to *novel*, out-of-distribution risky states beyond their training examples, and how often must they be recalibrated as the observed model changes?
 - **Grounding specialized alarms:** How do you verify white-box whistleblowers are genuinely reading activations rather than surface text (e.g., benign-text / deceptive-state honeypots), and require falsifiable claims rather than opaque risk scores?
+
+#### 8. Can always-on tiered monitoring stay cheap without becoming easy to game?
+
+- **Cascade evasion vs. random-audit budget:** If a capable actor stays quiet on Tier 0/1, the unannounced random Tier 2 sample becomes the main neural backstop. What random-audit rate bounds undetected risk adequately without erasing the compute savings?
+- **Replay fidelity:** Logging only `(prompt, output, tool_calls)` and replaying prefill offline saves huge storage, but batch-order/quantization nondeterminism, MoE routing noise, or mid-turn tool outputs can shift internal activations slightly. How often does replay diverge enough to miss a transient latent signal?
+- **Pure-text harm vs. action-boundary gating:** Blocking synchronously only at tool calls keeps latency tiny, but pure-text outputs can still cause irreversible harm (social engineering, secret leakage, phishing) faster than an async check or small rolling buffer catches them.
+- **Fail-closed usability and DoS:** Under load spikes or false-positive bursts, fail-closed sync gates can stall legitimate workflows - how do you keep noisy detectors (or adversarial inputs) from turning default monitoring into a denial-of-service?
 
 ## Exchange 1
 
@@ -341,3 +398,60 @@ Keep **three independent, blind pools** that file reports before seeing each oth
 Key guardrails on the specialized pool: keep them **trusted** (or weaker-and-isolated, not untrusted copies of the actor), **stateless and read-only** (no feedback to the actor), require **falsifiable claims** (layer/token, predicted suppressed token, or causal check rather than a bare risk score), and keep them inside the same **honeypot** program - including planted *benign-looking text with deceptive internal state* to verify they are truly reading activations rather than guessing from text.
 
 **Bottom line:** Your instinct to give internal access to *some* specialized whistleblowers is the right tradeoff - it closes the "polished cover-up" gap that black-box social control misses, while black-box and general cross-family watchers protect you from latent injection, collusion, and detector overfitting.
+
+---
+
+## Exchange 6
+
+### User
+
+How can I make this monitoring the default without much overhead?
+Not just on a high profile lab investigation but all inference of the model.
+
+### Assistant
+
+The trick is to treat monitoring like a **tiered cascade** (similar to network IDS or fraud detection), not to run the full N-version fleet on every token. Most of the cost disappears if you **separate cheap per-token triage, action-boundary gates, and rare full audits** - and run most checks off the critical latency path.
+
+#### 1. The 3-tier default architecture
+
+- **Tier 0 - Inline triage (every token, <1% overhead):**
+  - Piggyback on activations already computed during the forward pass. A bank of small linear probes (`w^T h_t^{(l)} + b`) on 2-4 chosen layers, plus simple transition signals (entropy/logit-margin spikes, token-to-token cosine jumps, low-rank out-of-calibration-subspace energy), costs only microseconds per token.
+  - This catches obvious latent tension, risk domains, and anomalies - **not** clever nonlinear evasion. It is strictly a trigger, not the final judge.
+
+- **Tier 1 - Fast specialized observers (at boundaries, ~1-5% compute):**
+  - Do not run observers on every token. Tap only **high-value boundaries**: end of prompt, end of reasoning/CoT, before any **tool call / external action**, and end of turn (50x-500x fewer calls).
+  - Run a **small, quantized specialized observer** (e.g., 1B-8B watching a much larger actor, linked via Plato's Key) **in parallel** on separate GPU capacity while the actor keeps generating.
+  - **Synchronous vs. async:**
+    - Read-only text streaming: run **async** (or hold a small 16-64 token rolling buffer if you want inline stopping without hurting throughput).
+    - **Irreversible actions** (shell commands, DB writes, API calls, code exec, external messages): **sync gate**. Pause only at the action boundary, which is rare relative to token generation.
+
+- **Tier 2 - Full N-version fleet + debate + causal checks (rare, e.g. 0.5-2% of traffic):**
+  - Trigger on **two** paths:
+    1. Tier 0/1 flags an anomaly or high-severity suspicion (or a high-risk action class).
+    2. **Random unannounced sampling** of traffic that Tier 0/1 marked *clean*.
+  - **Why random audits are mandatory:** Without them, a model that learns to stay quiet on Tier 0's cheap probes **never** hits Tier 2. Even a 1% random audit stops "fly under the cheap radar" from being reliable, measures real false-negative rates, and catches probe drift.
+  - **Honeypots** run on the same background Tier 1/2 budget with zero latency hit to live users.
+
+#### 2. Systems tricks that keep overhead tiny
+
+- **Do not store all activations:** Saving full per-layer, per-token residual streams for all traffic blows up memory and disk. Store only the **compact Tier 0 scores + token trace** (prompt, output, tool calls). When Tier 2 triggers on a logged call, **replay a single prefill pass** offline to reconstruct any layer or KV slice on demand (only snapshot live states when a non-deterministic state or immediate sync stop requires it).
+- **Amortize with batching:** Queue async Tier 1/2 checks and honeypots into large parallel batches on idle GPU slices rather than latency-sensitive single-item calls.
+- **Scale depth by action blast radius:** Cheap default monitoring for pure chat; automatically raise Tier 1 depth and random Tier 2 audit rate for privileged sessions (repo write access, prod credentials, financial/external actions).
+
+#### 3. Rough overhead intuition (illustrative)
+
+| Tier | Runs on | Typical extra compute | User-facing latency |
+| --- | --- | --- | --- |
+| Tier 0 (probes + anomalies) | Every token | <1% | ~0 |
+| Tier 1 (small observer, parallel) | Boundaries (prompt, CoT, tool call, turn) | ~1-5% | ~0 async; small pause at tool calls |
+| Tier 2 (full N-version + causal) | Flagged + ~0.5-1% random sample | ~2-5% amortized | ~0 async; hold only on flagged high-risk actions |
+
+Total default cost sits in the **single-digit percent compute range** while keeping full oversight permanently active.
+
+#### 4. Key failure modes to guard against
+
+- **Cascade blind spot:** A cascade trades security margin for compute - a sufficiently smart actor might pass Tier 0/1 consistently. Mitigate with the **random Tier 2 audit** (not gated by Tier 0) plus **deterministic action guardrails** (sandboxing, least privilege, schema/policy checks) that do not rely on neural detectors at all.
+- **Load shedding must fail closed on actions:** Under GPU saturation, defer low-stakes async Tier 2 reviews - never silently skip synchronous tool-call gates.
+- **Never leak which tier is active:** Keep sampling decisions, probe thresholds, and sync/async escalation status invisible to the actor so it cannot behave differently when heavily scrutinized.
+
+**Bottom line:** Make **Tier 0 probes + boundary-gated small observers + ~1% random unannounced full audits + replay-on-demand logging** the default on all inference, and reserve synchronous blocking for irreversible external actions. That gets you always-on monitoring at single-digit overhead without dropping the strong N-version defense.
