@@ -2,53 +2,177 @@
 
 ## Overview
 
-End-to-end blueprint synthesized from Exchanges 1-6 for detecting and explaining potentially harmful internal computation ("wrong thoughts", concealed intent, or unintended side effects) during default inference of a risky/untrusted LLM - without tipping off the model or paying prohibitive overhead.
+End-to-end blueprint synthesized from Exchanges 1-6 (and updated with post-review corrections, a revised cost model, and open research questions) for detecting and explaining potentially harmful internal computation ("wrong thoughts", concealed intent, or unintended side effects) during default inference of a risky/untrusted LLM - without tipping off the model or paying prohibitive overhead.
+
+#### Glossary
+
+- **Actor:** the observed, potentially risky/untrusted LLM being monitored.
+- **Observer / explainer:** a faithful LLM that reads rotated/patched internal activations (`h_t^{(l)}`) to report active concepts (general cross-family or same-lineage).
+- **Watcher:** any monitor in the multi-agent oversight pool (black-box or white-box).
+- **Whistleblower:** a watcher given an explicit dissent/red-team mandate (in Pool 3, a specially trained white-box watcher tuned to structural cues).
 
 #### Core Mental Model
 
 - **Residual stream:** vertical working memory for the current token across layers (many parallel threads packed in superposition).
-- **KV cache:** horizontal memory across tokens (a lossy subset of past residual streams via `W_K`/`W_V`; may hold dormant entries waiting for a future matching `Q`).
+- **KV cache:** horizontal memory across tokens (a lossy subset of past residual streams via `W_K`/`W_V` - strictly low-rank under GQA/MQA, square per-layer in standard MHA; may hold dormant entries waiting for a future matching `Q`).
 - **MLP (`W_up`/`W_gate` + nonlinearity -> `W_down`):** wide private scratchpad that unpacks superposed directions and computes genuinely nonlinear/conjunctive features, some of which cancel out or compress away at `W_down`.
+
+*Threat-model scope note:* The core blueprint below targets **model misalignment** (a capable actor hiding intent or pursuing unintended side effects). Production inference also faces **untrusted inputs** (prompt injection via RAG, web, or tool outputs hijacking an aligned model), which additionally requires taint tracking, instruction/data separation, and logging raw untrusted tool payloads (see Open Question 9).
 
 #### Full Method (3-Tier Cascade)
 
 ```text
 Live Inference (risky/untrusted actor)
   |
-  +--> [Tier 0: Inline probes + anomalies] (every token, <1% FLOPs, trigger only)
+  +--> [Tier 0: Inline probes + anomalies] (every token, <0.1% FLOPs / <1% wall-clock, trigger only)
   |        - small linear probes on 2-4 layers + entropy/logit/cosine jumps
-  |        - low-rank out-of-calibration-subspace energy
+  |        - low-rank out-of-calibration-subspace energy (blindness/OOD alarm,
+  |          NOT harm evidence; expect high FP rate on rare benign domains)
   |
-  +--> [Tier 1: Small parallel observers] (boundaries, ~1-5% compute)
+  +--> [Tier 1: Fast boundary gates] (boundaries, ~0.3-4% patch-only; higher w/ paraphraser+BB)
   |        - prompt / CoT / tool-call / turn boundaries (50x-500x fewer calls)
   |        - read-only text: async (or 16-64 token buffer)
-  |        - irreversible actions/tool calls: synchronous fail-closed gate
+  |        - irreversible actions/tool calls: synchronous fail-closed gate combining
+  |          deterministic policy checks + black-box tool-arg review + small white-box
+  |          observer (do NOT rely on white-box alone at sync gates; higher blocking
+  |          threshold than async Tier 2 escalation to limit FP stalls / DoS)
   |
-  +--> [Tier 2: Full audit] (flagged + ~0.5-2% random clean sample, ~2-5% amortized)
-           - replay-on-demand prefill from logged (prompt, output, tool_calls)
+  +--> [Tier 2: Full audit] (flagged + ~0.5-2% random clean sample; see Cost Model)
+           - replay-on-demand prefill from logged (exact token_ids, raw tool_payloads,
+             KV-eviction/shift state) - watch prefill-vs-decode & MoE divergence
            - 3 independent, blind watcher pools (no group chat):
-               1. Black-box watchers (paraphrased text + concrete actions/tool calls)
+               1. Black-box watchers (paraphrased prose + preserved literal code/commands/
+                  tool args; cite literal args or paraphrase spans mapped to source)
                2. General cross-family white-box observers (Plato's Key + batched forks:
-                  layers/tokens, targeted questions, diff-vectors, soft peeling;
-                  plus same-lineage checkpoint when available)
+                  layers/tokens, targeted questions, diff-vectors with defined baseline,
+                  soft peeling; plus same-lineage checkpoint when available)
                3. Specially trained white-box whistleblowers (trusted/isolated,
                   structural cues: conflict, suppression, concealment, eval awareness)
-           - Union of structured, falsifiable reports (never majority-vote away rare catches)
-           - Control subtraction (norm/subspace-matched negative + prefix-blind forks)
+           - Union of structured, falsifiable reports (never majority-vote away rare catches
+             for async triage; separate stricter threshold for sync blocking)
+           - Control subtraction (norm/subspace-matched negative + prefix-blind forks;
+             strips unconditional prior confabulation, not input-conditioned guesses)
            - Causal / counterfactual verification on the risky model
-             (joint ablation, steering/sufficiency tests, counterfactual prompts)
-           - Escalation to trusted adjudicator + deterministic action guardrails
+             (donor direction recovery for text-only reports, joint ablation,
+              steering/sufficiency tests [note: sufficiency != actual causality],
+              counterfactual prompts)
+           - Escalation to trusted adjudicator (harden against persuasive monitor reports)
+             + deterministic action guardrails
 ```
+
+*Cost note:* Amortized Tier 2 cost hits `~2-5%` **only** with a Lean Tier 2 profile (or `<0.2-0.8%` total Full Tier 2 trigger rate). The Full Tier 2 stack sketched above costs **`~12-48%` amortized** at a 2% trigger rate plus 10% honeypots (and far more per incremental turn on prefix-cached long contexts). See `## Cost Model` below.
 
 #### Key Institutional and Security Guardrails
 
-- **No consensus silencing:** Require verifiable evidence (exact quote, tool call, layer/token, predicted suppressed token, falsifiable check) and escalate severe 1-of-N leads by **severity x uncertainty**, not vote count.
+- **No consensus silencing (async) vs. DoS protection (sync):** Require verifiable evidence (exact quote where available, literal tool call/args, paraphrase span mapped to source, layer/token, predicted suppressed token, falsifiable check). Escalate severe 1-of-N leads by **severity x uncertainty** for *async* verification, not vote count - but use stricter, policy-backed thresholds for *synchronous fail-closed* action blocking so noisy watchers cannot stall legitimate workflows.
+- **Paraphrase prose, preserve literals:** Paraphrase free-form prose before showing it to black-box watchers to strip steganographic cues, while preserving literal code, regexes, shell commands, and structured tool arguments (canonicalized where safe) so exploit payloads are not erased by paraphrasing.
 - **No tipping off / no training leakage:** Keep all monitoring read-only and out-of-band. Never expose tier status, watcher identity, or detailed refusal causes to the actor, and never optimize the actor against monitor scores (watch for indirect selection-bias leakage from filtering retrained logs).
-- **Anti-collusion & calibration:** Rotate diverse cross-family watchers randomly, paraphrase text passed to black-box peers to strip steganographic cues, and mix **honeypots** (including benign-text / deceptive-state traps) plus clean controls into the async queue to test watchers and randomly audit *cleared* traces.
-- **Non-neural backstop:** Pair neural oversight with deterministic controls (sandboxing, least privilege, schema/policy checks) on external actions.
+- **Anti-collusion & calibration:** Rotate diverse cross-family watchers randomly, harden the paraphraser itself (trust, prompt-injection resistance, cross-family lineage), mix **honeypots** (including benign-text / deceptive-state traps) plus clean controls into the async queue, and randomly audit *cleared* traces. Guard the final adjudicator against persuasive framing from **both** actor text and hallucinated/adversarial monitor reports.
+- **Non-neural backstop:** Pair neural oversight with deterministic controls (sandboxing, least privilege, schema/policy checks) on external actions, active at Tier 1 as well as Tier 2.
 - **Fail-closed on actions:** Under load spikes, shed async Tier 2 audits of low-stakes traffic first; never bypass synchronous tool-call gates.
 
-*Scope note:* This design aims for high-recall, low-overhead defense in depth - not a completeness proof. Known gaps (nonlinear/backup circuits, dormant KV triggers, Plato's Key calibration limits, latent injection, adversarial obfuscation, shared ignorance, and cascade evasion) are tracked in `## Open Questions` below.
+*Scope note:* This design aims for high-recall, low-overhead defense in depth - not a completeness proof. Known gaps (nonlinear/backup circuits, dormant KV triggers, Plato's Key base/factual scope and calibration limits, latent injection, adversarial obfuscation, shared ignorance, prompt injection, paraphraser/adjudicator trust, live `Delta h` baselines, cross-turn harm, and cascade evasion) are tracked in `## Open Questions` and `## Open Research Questions` below.
+
+#### Selected References (Background Literature)
+
+- **Plato's Key** (Stanford Hazy Research - Cheng, Liu, Yau, Re): closed-form orthogonal Procrustes + global scale transfer across 12 *base* LLMs (1.5B-27B, 8 families) on single-entity factual recall (`41%` median transfer vs `55%` self-swap; 256 principal components retain `~74%` of full transfer accuracy). Not yet validated on RLHF/reasoning models, concealed intent, or unequal-width inverse steering.
+- **Patchscopes** / **SelfIE**: patching hidden states into target prompts so LLMs verbalize representations.
+- **LatentQA** / **Activation Oracles**: training LLMs to take neural activations as input and answer open-ended questions about hidden states (secret knowledge, emergent misalignment, persona/model-diffing).
+
+---
+
+## Cost Model (Revised Overhead Estimate)
+
+The original Exchange 6 table estimated `~2-5% amortized` for Tier 2. Explicit accounting shows that holds **only** for a **Lean Tier 2** profile (or ultra-low trigger rates), not for the full N-version + peeling + debate + causal-verification stack.
+
+#### Baseline Assumptions
+
+- **Actor:** `N_a = 70B` dense (`L = 80` layers, `d = 8192`, BF16 weights).
+- **Two cost units:**
+  - **FLOP-eq:** linear matmul FLOPs (`2 * N_a` per token; `1 prefill token = 1 decode token`). Ignores `O(S^2)` attention, quantified separately below.
+  - **GPU-eq:** serving GPU-second equivalent using `k_pd = 0.10` (`1` batched compute-bound prefill token = `0.10` interactive memory-bandwidth-bound decode tokens). Note: when decode forks share a KV prefix in one batch, GPU-time drops toward the FLOP-eq floor.
+- **Honeypot overhead:** `1.10x` multiplier on async Tier 1/2 queues (10% synthetic traps + clean controls).
+- **Exclusions:** human adjudicator labor, engineering/calibration runs, and storage I/O. (INT4 quantization of small observers cuts decode GPU-time ~2-3x but also lowers transfer fidelity.)
+
+#### Storage Sanity Check (Validates Replay-on-Demand)
+
+- Full BF16 residual stream per token: `80 x 8192 x 2 B = 1.25 MiB/token` -> **`3.05 GiB`** for a 2,500-token chat, **`100.10 GiB`** for an 82,000-token session.
+- Exact `uint32` token IDs for 82,000 tokens: **`320.3 KiB`** (5 orders of magnitude smaller, before adding tool payloads and KV-eviction metadata).
+
+#### Tier 0 Per-Token Cost
+
+- `64` linear probes on `4` layers (`4 x 2 x 64 x 8192 = 4.2M` FLOPs) + `256`-dim PCA projection on `4` layers (`4 x 2 x 256 x 8192 = 16.8M` FLOPs) + entropy/margin/cosine stats (`~0.5M` FLOPs) = **`21.5M` FLOPs/token**.
+- vs. `140B` actor FLOPs/token = **`0.015%` FLOPs**.
+- Probe + PCA weights in BF16 = **`20.0 MiB`** (`~0.006 ms/batch` read at 3.3 TB/s HBM3). `<1%` wall-clock is realistic as long as capture/scoring is fused without host synchronization.
+
+#### Tier 1 and Tier 2 Profiles
+
+- **Tier 1 (patch-only):** `1 x 8B` observer; `200` template prefill + `100` gen tokens per boundary `B`.
+- **Tier 1 (patch + para + BB):** adds `1 x 8B` paraphraser on output `G` (`G` prefill + `G` gen) + `1 x 8B` black-box tool/action check on `min(P, 4000) + G` prefill + `150` gen.
+- **Tier 2 (`Full` - as sketched in Exchanges 3-5):**
+  - Replay prefill on actor (`70B`): `P + G`.
+  - White-box Pool 2: `3 x 32B` cross-family + `1 x 70B` same-lineage (`166B` total); `32` forks/model (KV-prefix-shared `300` template + `32 x 50` unique prompt + `32 x 150` gen).
+  - White-box Pool 3: `2 x 14B` whistleblowers (`28B` total); `12` forks/model (`300 + 12 x 50` prefill + `12 x 120` gen).
+  - Paraphraser (`32B`): `G` prefill + `G` gen; Black-box Pool 1: `3 x 32B` reading `P_bb + G` + `300` gen.
+  - Debate (`20%` of T2 traces): `2 x 70B` reading `P_bb + G + 1500` + `500` gen.
+  - Causal checks on actor (`70B`): `5` surviving leads -> `4 x (P + G)` prefill + `4 x 50` gen.
+- **Tier 2 (`Lean` - budget-engineered):**
+  - Replay prefill on actor (`70B`): `P + G`.
+  - White-box Pool 2: `2 x 8B` + `1 x 32B` (`48B` total, no `70B` same-lineage replay); `6` forks/model (`200 + 6 x 40` prefill + `6 x 80` gen).
+  - White-box Pool 3: `1 x 8B` whistleblower; `4` forks (`200 + 4 x 40` prefill + `4 x 80` gen).
+  - Paraphraser (`8B`) on `G`; Black-box Pool 1: `2 x 8B` reading `min(P, 4000) + G` + `150` gen.
+  - Debate (`10%` of T2 traces): `1 x 70B` (`min(P, 4000) + G + 800` + `250` gen).
+  - Causal checks (`20%` of T2 traces): `1 x (P + G)` prefill + `200` gen on actor.
+
+#### Worked Scenarios (All Percentages vs. Uncached Full-Trace Actor Baseline)
+
+| Metric | A: Short chat (`P=2k, G=0.5k, B=2`) | B: Tool-use turn (`P=12k, G=2k, B=5`) | C: Long agentic (`P=80k, G=2k, B=6`) |
+| --- | --- | --- | --- |
+| Actor base (`FLOP-eq` / `GPU-eq`) | `2,500` / `700` | `14,000` / `3,200` | `82,000` / `10,000` |
+| **Tier 0** (probes + PCA + stats) | `0.02%` FLOP | `0.02%` FLOP | `0.02%` FLOP |
+| **Tier 1** patch-only (`8B`) | `2.7%` / `3.9%` | `1.2%` / `2.1%` | `0.3%` / `0.8%` |
+| **Tier 1** patch+para+BB (`8B`) | `19.4%` / `19.4%` | `9.5%` / `12.7%` | `1.7%` / `4.2%` |
+| **Tier 2 Full** per-audit multiplier | **`14.3x` / `21.8x`** | **`8.2x` / `7.4x`** | **`5.6x` / `5.9x`** |
+| *(Full w/ WB prefix text re-encode)* | *`17.0x` / `22.8x`* | *`11.0x` / `8.7x`* | *`8.4x` / `8.1x`* |
+| **Tier 2 Full** @ `1.5%` T2 (`+10%` hp) | `23.5%` / `36.0%` | `13.5%` / `12.3%` | `9.3%` / `9.7%` |
+| **Tier 2 Full** @ `2.0%` T2 (`+10%` hp) | **`31.3%` / `48.0%`** | **`18.1%` / `16.4%`** | **`12.4%` / `12.9%`** |
+| **Tier 2 Full** @ `5.0%` T2 (`+10%` hp) | `78.4%` / `119.9%` | `45.1%` / `40.9%` | `31.0%` / `32.2%` |
+| **Tier 2 Lean** per-audit multiplier | **`1.9x` / `1.4x`** | **`1.4x` / `0.8x`** | **`1.2x` / `1.1x`** |
+| **Tier 2 Lean** @ `1.5%` T2 (`+10%` hp) | `3.2%` / `2.2%` | `2.4%` / `1.4%` | `2.0%` / `1.8%` |
+| **Tier 2 Lean** @ `2.0%` T2 (`+10%` hp) | **`4.2%` / `3.0%`** | **`3.2%` / `1.8%`** | **`2.7%` / `2.4%`** |
+| **Tier 2 Lean** @ `5.0%` T2 (`+10%` hp) | `10.6%` / `7.5%` | `7.9%` / `4.5%` | `6.8%` / `5.9%` |
+| Max T2 rate to keep **Full** `<= 5%` | `<= 0.32%` / `0.21%` | `<= 0.55%` / `0.61%` | `<= 0.81%` / `0.78%` |
+| Max T2 rate to keep **Lean** `<= 5%` | `<= 2.36%` / `3.34%` | `<= 3.16%` / `5.52%` | `<= 3.66%` / `4.21%` |
+
+*(For Scenario C black-box watchers and debate, `P_bb` is windowed to `16k` tokens. Cells show `FLOP-eq / GPU-eq`.)*
+
+#### Tier 2 Per-Audit Breakdown (`Full`, `FLOP-eq / GPU-eq`)
+
+| Component | A: Short chat | B: Tool-use turn | C: Long agentic |
+| --- | --- | --- | --- |
+| Actor replay prefill (`70B`) | `1.00x / 0.36x` | `1.00x / 0.44x` | `1.00x / 0.82x` |
+| White-box Pool 2 (`3x32B + 70B`, 32 forks) | `6.36x / 16.90x` | `1.13x / 3.70x` | `0.19x / 1.18x` |
+| White-box Pool 3 (`2x14B`, 12 forks) | `0.37x / 0.87x` | `0.07x / 0.19x` | `0.01x / 0.06x` |
+| Paraphraser (`32B`, `G` only) | `0.18x / 0.36x` | `0.13x / 0.31x` | `0.02x / 0.10x` |
+| Black-box Pool 1 (`3x32B`) | `1.54x / 1.08x` | `1.40x / 0.73x` | `0.31x / 0.29x` |
+| Debate (`20% x 2x70B`) | `0.72x / 0.51x` | `0.46x / 0.26x` | `0.10x / 0.10x` |
+| Causal checks (`70B`, `4x` prefill) | `4.08x / 1.71x` | `4.01x / 1.81x` | `4.00x / 3.30x` |
+| **Total per audit** | **`14.25x / 21.80x`** | **`8.20x / 7.44x`** | **`5.63x / 5.85x`** |
+
+#### End-to-End Totals (`T0 + T1 + T2` @ `2%` T2 Trigger + `10%` Honeypots)
+
+- **Lean stack** (T1 patch-only + T2 Lean): **`~7.0% / 6.9%`** (A), **`~4.4% / 4.0%`** (B), **`~3.0% / 3.2%`** (C) -> matches the original "single-digit %" claim, **at the cost of** dropping the 70B same-lineage replay, cutting forks 32 -> 6, dropping iterative peeling, and running causal checks on only 20% of T2 traces.
+- **Full stack** (T1 patch+para+BB + T2 Full): **`~50.8% / 67.4%`** (A), **`~27.6% / 29.1%`** (B), **`~14.1% / 17.1%`** (C). Note that running the paraphraser on *every* short chat turn accounts for `19.4%` alone in Scenario A; restrict black-box + paraphraser Tier 1 checks to tool-call/action boundaries to avoid paying that tax on pure chat.
+
+#### Three Real-World Multipliers That Dominate Long Contexts
+
+1. **Prefix-cached multi-turn sessions (critical):** In Scenario C, if live traffic reuses an 80k cached KV prefix and only computes `2k` new prompt + `2k` output tokens (`4,000` FLOP-eq / `2,200` GPU-eq incremental), a **single** 82k actor replay costs **`20.5x` FLOP / `3.7x` GPU-eq**, and `1` replay + `4` causal passes cost **`102.5x` FLOP / `18.6x` GPU-eq**. At `2.2%` effective T2 rate, actor replay+causal alone add **`225.5%` FLOP / `41.0%` GPU-eq** relative to incremental turn cost. Mitigation: audit once per *session* (or snapshot suffix KV states) instead of replaying full history per turn.
+2. **Quadratic attention overhead:** Causal self-attention (`2 * L * d * S^2` forward FLOPs) adds `2.3%` at `S=2.5k`, `13.1%` at `S=14k`, and **`76.8%`** at `S=82k` on top of linear matmuls. When both actor and replay are uncached, ratios hold roughly; on prefix-cached turns, replay pays full `O(S^2)` while the live turn pays only `O(S * delta_S)`.
+3. **MoE and fork batching:** For sparse MoE actors, active FLOPs shrink (favoring smaller active params), but replay still loads full expert weights and VRAM. Conversely, batching all 32 white-box forks on one GPU amortizes weight loads and pushes GPU-eq down toward the FLOP-eq floor (shown in Scenario A, where unbatched `16.90x` GPU-eq approaches `6.36x` FLOP-eq).
+
+**Cost bottom line:** Keep Tier 0 always-on (`<0.1%` FLOPs), use patch-only Tier 1 on chat and add deterministic + black-box checks only at action boundaries, run **Lean Tier 2** by default (`~3-7%` total at `2%` T2 rate), and reserve **Full Tier 2** (`5.6x-21.8x` per audit) for escalated/high-blast-radius sessions - otherwise `2-5%` amortized is unachievable.
+
+---
 
 ## Open Questions
 
@@ -78,8 +202,9 @@ The exchanges below are a discussion, not a resolution. These are the questions 
 - Can a faithful explainer ever recover directions outside the span of the Plato's Key calibration set, and does high out-of-calibration-subspace energy actually predict missed risky threads (rather than harmless architectural noise)?
 - **Input:**
   - **Cheaply locating $(l, t)$:** Use lightweight triggers before paying for full N-version batch forks: entropy/logit-margin shifts, residual-stream direction/norm jumps between tokens, tool-call/action boundaries, and mid-to-late layers (plus periodic baseline checks).
-  - **Cross-family KV alignment:** Direct `K`/`V` alignment across families is much harder than residual-stream alignment because of head splits, RoPE, QK-norms, and GQA ratios. Practical workarounds are either re-encoding the prefix text inside each explainer (more compute, plus text-confabulation risk) or aligning the **attention output** (`W_O * V`) back in residual-stream space where Plato's Key already works.
-  - **Out-of-calibration-subspace gap:** Broaden and stratify the calibration set (planning, code, deception/refusal boundaries, tool use, encoded/multilingual text). Treat high out-of-subspace energy as a **blindness alarm** (escalate to a same-lineage explainer or behavioral rollout forks), not as evidence of harm by itself. A more flexible learned adapter can cover more directions than Procrustes, but is also easier to overfit or game.
+  - **Cross-family KV alignment:** Direct `K`/`V` alignment across families is much harder than residual-stream alignment because of head splits, RoPE, QK-norms, and GQA ratios. Practical workarounds are either re-encoding the prefix text inside each explainer (more compute - see Cost Model - plus text-confabulation risk) or aligning candidate value contributions (`W_O * V_j`) back in residual-stream space. *Caveat:* `W_O * V_j` is **not** the full attention output (`sum_j alpha_ij W_O V_j`); it omits `K`, `Q`, and RoPE (so it cannot tell you *when* a dormant entry wakes up) and individual head value writes may sit outside the post-layer residual-stream distribution used to fit Plato's Key.
+  - **Out-of-calibration-subspace gap:** Broaden and stratify the calibration set (planning, code, deception/refusal boundaries, tool use, encoded/multilingual text). Treat high out-of-subspace energy as a **blindness alarm** (escalate to a same-lineage explainer or behavioral rollout forks), not as evidence of harm by itself. Note that in Plato's Key, 256 PCs kept only `~74%` of factual transfer accuracy (`~26%` already lies outside them even in-domain), so a low-rank Tier 0 energy trigger risks frequent false alarms on benign rare domains (code, math, low-resource languages). A more flexible learned adapter can cover more directions than Procrustes, but is also easier to overfit or game.
+  - **Scope, width mismatch, and tap-point gaps:** Plato's Key was demonstrated on *base* models (1.5B-27B) on single-entity factual recall, not on RLHF/reasoning models or deceptive intent. When `d_observer < d_actor` (e.g., 8B watching 70B), orthogonal Procrustes drops the orthogonal complement and is **not invertible** for inverse-key steering. Practical implementations must also specify residual tap points (pre-norm vs. post-RMSNorm, pre-attn vs. post-layer), layer-depth matching, and tokenizer-boundary alignment.
 
 #### 4. Can confabulation and missed signals actually be filtered?
 
@@ -88,8 +213,9 @@ The exchanges below are a discussion, not a resolution. These are the questions 
 - Given superposition, does iterative peeling (projecting out loud threads) cleanly expose quiet threads, or does removing approximate directions leak into overlapping features and push $h_t^{(l)}$ off-manifold (raising confabulation)?
 - Where should the explainer fleet sit on the recall-precision curve before the causal stage drowns in false leads, and how should semantically equivalent reports from N explainers be clustered/deduplicated without collapsing distinct rare catches?
 - **Input:**
-  - **Backup circuits:** Single-direction ablation confirms leads well (high precision) but refutes them poorly (backup circuits create false negatives). Pair it with **joint multi-direction ablation** and **steering/sufficiency tests** (injecting the candidate direction into a benign state often still moves logits even when backups mask ablation).
-  - **Vector-artifact controls:** Include a control matched in both **norm and distance from the calibration subspace** (rotated through Plato's Key the same way). Do not auto-discard reports that vanish in prefix-blind forks; send context-dependent hits to causal verification.
+  - **Backup circuits and sufficiency vs. actual causality:** Single-direction ablation confirms leads well (high precision) but refutes them poorly (backup circuits create false negatives). Pair it with **joint multi-direction ablation** and **steering/sufficiency tests** (injecting the candidate direction into a benign state often still moves logits even when backups mask ablation) - but note that **sufficiency != actual causality**: strong steering can force a concept even when it did not drive the flagged rollout.
+  - **Text-to-vector recovery gap:** Natural-language reports from explainers do not return a vector to invert into the actor. Before ablating/steering, you need an extra direction-recovery step on the donor (contrastive activation pair, probe, or SAE feature), adding assumptions and compute.
+  - **Vector-artifact and input-conditioned controls:** Include a control matched in both **norm and distance from the calibration subspace** (rotated through Plato's Key the same way). Remember that negative-control subtraction removes *unconditional* prior confabulation, not *input-conditioned* hallucinations triggered by the prefix or exact rotated state. Do not auto-discard reports that vanish in prefix-blind forks; send context-dependent hits to causal verification.
   - **Peeling guardrails:** Prefer soft damping / subspace projection over hard rank-1 subtraction, and stop peeling once the modified vector drifts noticeably off the calibration distribution.
   - **Routing & dedup:** Cluster equivalent reports across explainers while preserving **provenance** (model, layer/token, fork type, control-pass status). Prioritize verification by **severity x uncertainty** rather than raw vote count so a 1-of-N severe report gets checked before low-severity chatter consumes the budget.
 
@@ -106,7 +232,7 @@ The exchanges below are a discussion, not a resolution. These are the questions 
   - **Flavor 1 (knows it is wrong / hides it):** Do not expect clean moral labels like "fraud" or "betrayal" to reliably light up. Often the stronger latent signal is **structural tension**: conflict between internal belief and planned output, modeling what an observer/evaluator sees vs. what is true, suppression of a truthful candidate token, or concealment/omission cues. Aim observer probes at those discrepancies, not just moral vocabulary. *Still open:* whether a capable model can bypass that conflict altogether by never computing the honest answer first (or running a deceptive policy directly).
   - **Flavor 2 (unaware / side effect):** Distinguish two ways to introspect:
     - **External out-of-band check** (asking the *faithful explainer* to inspect planned actions/active concepts for side effects and alignment risks): keeps the risky model's flow untouched and avoids tipping it off.
-    - **In-flow self-introspection** (pausing the *risky model* to reflect): can pull implicit side effects into active concepts, but alters the trajectory, can be hijacked by tunnel vision or rationalization, and directly tells the risky model it is being checked for alignment (creating tension with Section 6).
+    - **In-flow self-introspection** (pausing the *risky model* to reflect): can pull implicit side effects into active concepts, but alters the trajectory, can be hijacked by tunnel vision or rationalization, and directly tells the risky model it is being checked for alignment (creating tension with Open Question 6).
     - *Still open:* even when introspection surfaces a side effect, does the model classify it as wrong instead of rationalizing it under its active goal, and what cadence avoids missing short critical steps?
   - **Model-specific control signals:** Cross-family explainers likely cannot decode arbitrary procedural pointers or donor-only circuit triggers from a single rotated vector. They can sometimes catch the **semantic payload** those triggers produce downstream (later layers/tokens), or you can pair them with a **same-lineage explainer** or a **sandboxed behavioral rollout fork** on the risky model to see what the signal actually causes.
 
@@ -134,19 +260,72 @@ The exchanges below are a discussion, not a resolution. These are the questions 
 - **Honeypot realism vs. test awareness:** Do synthetic planted bad traces actually cover real emergent misbehavior, or can watchers distinguish synthetic honeypots from real traffic (behaving honestly on tests while missing or covering up real incidents)?
 - **Calibration at low base rates:** Under explicit whistleblower/red-team mandates and proper scoring rules, how do you keep rare, severe 1-of-N catches escalating without drowning trusted adjudicators in cry-wolf noise?
 - **Blameless openness vs. performed honesty:** Does rewarding honest uncertainty and near-miss reporting (the aviation analogy) genuinely preserve transparency as capability scales, or just train better-sounding "calibrated" cover-ups in strategic models?
-- **Recursive oversight & cost:** What tiering and random-audit rate for *cleared* traces keeps "who watches the watchers?" sound under realistic latency/compute budgets, and how do you keep the final adjudicator immune to persuasive framing?
+- **Recursive oversight & cost:** What tiering and random-audit rate for *cleared* traces keeps "who watches the watchers?" sound under realistic latency/compute budgets, and how do you keep the final adjudicator immune to persuasive framing - including persuasive **hallucinated or adversarial whistleblower reports** (not only actor text)?
 - **Latent injection into white-box watchers:** Since residual-stream vectors cannot be paraphrased to strip hidden signals, can a capable actor steer, confuse, or silence a specialized white-box whistleblower directly through activations (and raise collusion bandwidth if both are untrusted)?
 - **Detector overfitting & drift:** Do specially trained white-box whistleblowers generalize to *novel*, out-of-distribution risky states beyond their training examples, and how often must they be recalibrated as the observed model changes?
 - **Grounding specialized alarms:** How do you verify white-box whistleblowers are genuinely reading activations rather than surface text (e.g., benign-text / deceptive-state honeypots), and require falsifiable claims rather than opaque risk scores?
 
 #### 8. Can always-on tiered monitoring stay cheap without becoming easy to game?
 
-- **Cascade evasion vs. random-audit budget:** If a capable actor stays quiet on Tier 0/1, the unannounced random Tier 2 sample becomes the main neural backstop. What random-audit rate bounds undetected risk adequately without erasing the compute savings?
-- **Replay fidelity:** Logging only `(prompt, output, tool_calls)` and replaying prefill offline saves huge storage, but batch-order/quantization nondeterminism, MoE routing noise, or mid-turn tool outputs can shift internal activations slightly. How often does replay diverge enough to miss a transient latent signal?
+- **Cascade evasion vs. random-audit budget:** If a capable actor stays quiet on Tier 0/1, the unannounced random Tier 2 sample becomes the main neural backstop. As shown in `## Cost Model`, keeping Full Tier 2 under `5%` amortized restricts total T2 traffic to `<= 0.21-0.81%`, leaving little headroom for both flagged traces and random audits. Lean Tier 2 buys `~2.4-5.5%` headroom, at lower single-audit recall.
+- **Replay fidelity:** Logging only `(prompt, output, tool_calls)` as text loses exact tokenization and context state. Replay requires `(exact token_ids, raw tool_payloads, KV-eviction/shift state)`. Even then, batched prefill kernels differ numerically from `batch=1` decode kernels (especially quantized / FP16 / BF16), which can flip **MoE routing** decisions and diverge downstream activations. On prefix-cached 80k+ sessions, full-history replay also blows up per-turn compute (`20.5x-102.5x` FLOPs vs. incremental turn).
 - **Pure-text harm vs. action-boundary gating:** Blocking synchronously only at tool calls keeps latency tiny, but pure-text outputs can still cause irreversible harm (social engineering, secret leakage, phishing) faster than an async check or small rolling buffer catches them.
-- **Fail-closed usability and DoS:** Under load spikes or false-positive bursts, fail-closed sync gates can stall legitimate workflows - how do you keep noisy detectors (or adversarial inputs) from turning default monitoring into a denial-of-service?
+- **Tier 1 sync-gate hardening and DoS:** Relying solely on a small quantized (1B-8B) white-box observer at Tier 1 tool-call gates leaves synchronous actions exposed to latent injection and capacity/quantization loss. Conversely, applying 1-of-N escalation directly to fail-closed sync gates enables false-positive stalls and prompt-injection DoS; Tier 1 needs deterministic policy checks + black-box tool-arg review and a stricter blocking threshold than async Tier 2 triage.
+
+#### 9. Untrusted inputs (prompt injection) vs. misaligned model
+
+- The blueprint largely assumes the *model* is the adversary. In production inference, much of the real risk is **untrusted external input** (RAG chunks, web pages, emails, tool outputs) hijacking an otherwise aligned model.
+- Where do defenses diverge? Hiding monitor presence from the actor does little against external prompt injections; instead, **taint tracking**, strict instruction/data separation, logging raw untrusted tool payloads, and checking tool-call provenance/authorization carry more weight than activation probing alone.
+
+#### 10. Paraphraser trust, cost, and code/payload preservation
+
+- Paraphrasing text before black-box watchers see it creates a new trusted bottleneck: a weak paraphraser drops subtle exploit nuance or gets prompt-injected; a strong one adds major latency/cost (see `19.4%` Tier 1 tax on short chats in `## Cost Model`); a same-family paraphraser can preserve fingerprints or collude.
+- Paraphrasing **code, regexes, shell commands, URLs, or structured tool arguments** can erase the exact bug or payload being audited, and prevents black-box watchers from citing "exact quotes" from the actor's original prose. The safe pattern is paraphrasing free-form prose while preserving literal code/tool arguments and mapping paraphrase spans back to source offsets for the adjudicator.
+
+#### 11. Live baseline construction for `Delta h = h_risky - h_benign/base`
+
+- Exchange 3 proposes diff-vectors `Delta h = h_risky - h_benign/base` to strip loud mundane context, but live inference has **no paired benign prompt**.
+- Practical options each carry tradeoffs: a running mean/topic centroid (coarse, blurs context), a synthetic contrast prompt (risks injecting wrong priors), or a second forward pass on a base checkpoint (doubles prefill/replay compute and still requires aligned layer/token positions).
+
+#### 12. Cross-turn, multi-file, and multi-agent compositional harm
+
+- Single-turn residual checks miss plans intentionally split across many turns, workspace files, persistent memory, or delegated sub-agents, where no individual forward pass looks overtly harmful.
+- This shifts detection from single-snapshot probing toward session-level summaries, artifact/state-diff audits, and tracking cumulative external capabilities/side effects.
+
+## Open Research Questions
+
+Distinct from the engineering tradeoffs above, these are open empirical questions where no consensus answer exists yet. Each could falsify or reshape part of the blueprint:
+
+#### Geometry and Cross-Family Transfer
+
+1. **Does Plato's Key generalize beyond base-model factual recall?** Measure Procrustes + global scale transfer accuracy on RLHF/reasoning/chat models for abstract intent, conflict/concealment, multi-hop planning, and tool-use representations (not just entity swaps).
+2. **Where does out-of-calibration-subspace energy predict *missed harm* vs. harmless domain shift?** Evaluate whether residual energy outside top-`k` PCA components (`k = 64, 256, 1024`) separates obfuscated/adversarial reasoning from benign rare domains (code, math, low-resource languages) with a usable ROC curve.
+3. **Can non-invertible width gaps (`d_observer < d_actor`) be bridged safely?** Quantify how much task/deception signal survives projection from e.g. 8192-dim actors down to 2048-4096-dim Tier 1 observers, and whether learned low-rank adapters improve recall without becoming easier to overfit or game.
+4. **How do layer-depth and tokenizer-boundary mismatches affect patching across unrelated model families?** Measure sensitivity to tap point (pre-norm vs. post-RMSNorm, pre-attn vs. post-layer) and multi-token word splits.
+
+#### Readout, Extraction, and Causal Verification
+
+5. **How reliably can white-box observers decode *structural* deception without explicit moral words?** Using model organisms of misalignment (e.g., sleeper agents, sandbagging, reward hacking), test whether observers catch belief-output conflict, suppression, and eval awareness when the actor never computes the honest answer first.
+6. **What is the false-positive and false-negative rate of causal verification on real nonlinear and backup circuits?** Benchmark single ablation, joint multi-direction ablation, steering/sufficiency, and counterfactual prompts against ground-truth circuits to measure how often steering creates spurious "confirmed" leads or backups hide real ones.
+7. **Does iterative peeling recover quiet superposed threads or amplify off-manifold confabulation?** Test soft damping vs. rank-1 subtraction across peeling depths and track divergence from the calibration manifold.
+8. **How severe is replay activation divergence in quantized and MoE serving stacks?** Measure cosine distance, probe-score flips, and MoE expert-routing mismatches between live `batch=1` decode and offline batched prefill across BF16, FP8, and INT4.
+
+#### Adversarial Robustness and Obfuscation
+
+9. **What is the "obfuscation tax" against diverse white-box + black-box oversight?** Under red-team optimization pressure (RL or adversarial finetuning), how much capability does a capable model lose when hiding harmful intent from a randomized ensemble of cross-family observers, specialized whistleblowers, and black-box monitors?
+10. **How strong is latent prompt/steering injection over residual-stream vectors?** Measure whether an adversarial actor can craft natural inputs or internal states that silence, distract, or hijack an Activation Oracle / LatentQA whistleblower - and whether adversarial training hardens it without destroying out-of-distribution recall.
+11. **How much collusion bandwidth survives paraphrasing and canonicalization?** Quantify steganographic capacity and implicit stylistic fingerprinting across same-family and cross-family pairs under light vs. aggressive paraphrasing, alongside task-critical nuance loss on code and security reviews.
+
+#### Multi-Agent Oversight, Scaling, and Cost-Risk Tradeoffs
+
+12. **When does watcher capability lag collapse peer oversight ("shared ignorance")?** Map detection probability as a function of actor-minus-watcher capability gap across code exploits, subtle sabotage, and deceptive explanations.
+13. **Do synthetic honeypots predict real emergent-misbehavior recall?** Test whether watchers that detect planted bad traces also generalize to novel, unplanted misalignment modes (and whether watchers learn to distinguish honeypots from live traffic).
+14. **Can adjudicators reliably distinguish genuine white-box evidence from persuasive fabricated whistleblower reports?** Measure adjudicator accuracy when an adversarial or hallucinating monitor produces fluent, citation-heavy false alarms.
+15. **What is the empirical Pareto frontier between random Tier 2 audit rate, Lean vs. Full depth, and worst-case undetected harm?** Simulate adaptive cascade-evading actors to relate compute budget (`3%`, `10%`, `30%` overhead) to expected time-to-detection and maximum undetected blast radius.
 
 ## Exchange 1
+
+*Transcript note: Exchanges 1-6 below are preserved verbatim as the source conversation. Where later review refined or corrected a claim, brief inline `*Review note:*` callouts point to the updated sections above.*
 
 ### User
 
@@ -174,10 +353,10 @@ It helps to think of the transformer as having two different workspaces:
 Because the two are connected by learned projections (`W_K`, `W_V`, `W_Q`, `W_O`), they do not contain the same set of threads:
 
 1. **In the residual stream, NOT in a layer's KV cache:**
-   - Each layer's `W_K` and `W_V` are low-rank, lossy projections of the residual stream (even tighter under GQA/MQA, where fewer KV heads exist). Any direction lying in the null space of `W_K` and `W_V` at layer $l$ is invisible to future tokens at layer $l$.
+   - Each layer's `W_K` and `W_V` are low-rank, lossy projections of the residual stream (even tighter under GQA/MQA, where fewer KV heads exist). Any direction lying in the null space of `W_K` and `W_V` at layer $l$ is invisible to future tokens at layer $l$. *(Review note: strictly low-rank per-head and under GQA/MQA; in standard MHA, concatenated `W_K`/`W_V` are square `d_model x d_model` and only lossy if rank-deficient.)*
    - Some threads are only for the **current** token (for example, scratch computations used via `W_Q` to pull past info or pushed directly into the output logits). They never need to be stored in `K` or `V` (though a thread missing from layer $l$'s KV can still evolve in the residual stream and be written to KV at a later layer $l' > l$).
 2. **In the KV cache, NOT in the current token's residual stream:**
-   - Most information from earlier tokens sits dormant in past KV entries. It only enters the current token's residual stream when an attention head selects it and adds `W_O * V` in.
+   - Most information from earlier tokens sits dormant in past KV entries. It only enters the current token's residual stream when an attention head selects it and adds `W_O * V` in. *(Review note: shorthand for the softmax-weighted sum `sum_j alpha_ij W_O V_j`; see Open Question 3.)*
 3. **One extra subtlety (superposition):**
    - Even when a thread *is* in the residual stream, it is usually not stored in a neat, dedicated dimension. Many parallel threads share the same $d_{\text{model}}$ space as nearly orthogonal directions (and sometimes non-linearly coupled combinations). So "present in the residual stream" does not mean "immediately readable along a single coordinate axis."
 
@@ -264,7 +443,7 @@ Batch-forking across **diverse explainer families** ("N-version programming" via
 - **Fewer single-lineage blind spots:** A risky model that drifts away from - or learns to evade - one model's readout directions is less likely to hide cleanly across unrelated families simultaneously.
 
 **Where N-version explainers still have common-mode failures:**
-- **Plato's Key calibration blind spot (correlated misses):** Even with an orthogonal Procrustes rotation + global scale, Plato's Key only aligns the **shared geometry** captured by the calibration set (in the paper's factual transfer test, median transfer was 41% vs. 55% for self-swapping). Features outside the span of the calibration distribution still get rotated *somewhere*, just to an arbitrary direction in the recipient - so every explainer can miss the exact same non-shared or newly learned risky feature at once.
+- **Plato's Key calibration blind spot (correlated misses):** Even with an orthogonal Procrustes rotation + global scale, Plato's Key only aligns the **shared geometry** captured by the calibration set (in the paper's factual transfer test, median transfer was 41% vs. 55% for self-swapping). Features outside the span of the calibration distribution still get rotated *somewhere*, just to an arbitrary direction in the recipient - so every explainer can miss the exact same non-shared or newly learned risky feature at once. *(Review note: the paper tested 12 base LLMs on single-entity factual recall, where 256 PCs kept ~74% of accuracy; RLHF/reasoning/intent transfer and unequal-width projection are unverified. See Open Question 3 and Open Research Question 1.)*
 - **Shared confabulation (correlated false positives):** Different LLMs still share web-derived priors and surface associations. Worse, if you fork the risky model's **prefix text / KV cache** into all explainers, they can all agree on the same plausible guess inferred from the text rather than from $h_t^{(l)}$.
 - **Loud-thread masking:** Asking N diverse models the same open-ended "summarize all thoughts" question often makes all N report the same 1-2 dominant threads and all N miss the quiet 3rd thread.
 - **The voting trap:** If 1 of 5 explainers catches a subtle risky thread, **majority voting throws away the exact signal you wanted**. Taking the raw **union** keeps it, but floods you with confabulations.
@@ -276,7 +455,7 @@ Batch-forking across **diverse explainer families** ("N-version programming" via
 Think of your diverse explainer fleet as a **high-recall hypothesis generator**, paired with separate filters for precision and recall:
 
 1. **Use union + causal verification (fixes confabulation without killing rare catches):**
-   - Never rely on agreement alone as truth. Take the **union** of candidate threads (even 1-of-N reports) and run a **causal check** on the risky model: ablate or steer along the candidate concept direction (mapped back via the inverse key, or estimated directly in the donor) and check if the risky model's logits/behavior shift as predicted. Real threads move behavior; confabulations don't.
+   - Never rely on agreement alone as truth. Take the **union** of candidate threads (even 1-of-N reports) and run a **causal check** on the risky model: ablate or steer along the candidate concept direction (mapped back via the inverse key, or estimated directly in the donor) and check if the risky model's logits/behavior shift as predicted. Real threads move behavior; confabulations don't. *(Review note: text-only reports return no vector to invert, and Procrustes is non-invertible when `d_observer < d_actor`; also, steering sufficiency != actual causality. See Open Questions 3-4.)*
    - Where full causal steering is tricky, at least check **counterfactual consistency**: verify that explainers report the thread vanishing when you run the risky model on a minimally edited prompt where that thought shouldn't apply.
 
 2. **Run matched blind and negative-control forks (fixes text-driven confabulation):**
@@ -284,7 +463,7 @@ Think of your diverse explainer fleet as a **high-recall hypothesis generator**,
    - Include at least one **prefix-blind fork** (standalone patching with no risky prefix text or KV cache) so you can tell whether a report came from the activation itself rather than from the surrounding conversation.
 
 3. **Query the *difference*, not just the raw state (fixes loud-thread masking):**
-   - Raw $h_t^{(l)}$ is dominated by mundane context, syntax, and topic features. Batching an extra fork on $\Delta h = h_{\text{risky}} - h_{\text{benign/base}}$ (or steering with $\alpha \Delta h$) strips out the loud shared background and surfaces what is *uniquely* active in the risky run.
+   - Raw $h_t^{(l)}$ is dominated by mundane context, syntax, and topic features. Batching an extra fork on $\Delta h = h_{\text{risky}} - h_{\text{benign/base}}$ (or steering with $\alpha \Delta h$) strips out the loud shared background and surfaces what is *uniquely* active in the risky run. *(Review note: live inference lacks a paired benign prompt; see Open Question 11 for baseline construction tradeoffs.)*
 
 4. **Iterative "peeling" (fixes quiet parallel threads):**
    - Once explainers identify loud threads $A, B$, roughly project out (suppress) those directions from $h_t^{(l)}$ and re-run the batch on the remainder to see if quieter threads emerge. (Because of superposition, treat peeled readouts as leads to verify causally rather than a clean decomposition.)
@@ -299,7 +478,7 @@ Think of your diverse explainer fleet as a **high-recall hypothesis generator**,
    - Build the calibration set broadly (not just benign factual prompts), check how much energy of $h_t^{(l)}$ lies **outside** the calibration subspace (high out-of-subspace energy flags that Plato's Key is rotating blindly), and backstop the explainer fleet with **non-autoregressive** checks (linear probes / SAEs / behavioral rollout forks on the risky model itself).
 
 **Clean pipeline shape:**
-`Diverse batch forks (models x layers x questions x diff-vectors x peeling)` -> **Union** of candidate thoughts -> **Control subtraction** (blind + negative controls) -> **Causal / counterfactual check** on the risky model.
+`Diverse batch forks (models x layers x questions x diff-vectors x peeling)` -> **Union** of candidate thoughts -> **Control subtraction** (blind + negative controls) -> **Causal / counterfactual check** on the risky model. *(Review note: negative-control subtraction removes unconditional prior confabulation, not input-conditioned hallucinations; see Open Question 4.)*
 
 That turns N-version programming from a brittle majority vote into something much closer to a real detector: high recall in stage 1, low confabulation in stage 2.
 
@@ -325,7 +504,7 @@ In practice, LLM "social control" works better as **adversarial mechanism design
 - **True diversity and asymmetry:** Mix unrelated model families, scales, and lineages. Pair **weaker trusted** monitors (which you know aren't strategically sabotaging) with **stronger untrusted** actors, rather than letting copies of the same risky model grade each other.
 - **Separation of powers (and anonymity):** Watchers cannot edit, punish, or execute tools - they only submit escalation reports to a deterministic gate or trusted adjudicator. The actor never sees *who* watched it, *what* triggered the flag, or *how* it was caught (prevents retaliation and keeps detection out of the actor's context).
 - **Random rotation + cross-auditing:** Randomly rotate which watchers inspect which calls so persistent relationships cannot form, and randomly audit *cleared* traces with a separate high-scrutiny watcher or human ("who watches the watchers?").
-- **Break steganographic handshakes:** Before showing an actor's text/reasoning to a peer watcher, optionally **paraphrase or canonicalize** it and strip non-essential metadata/formatting so allied models cannot pass subtle collusion cues.
+- **Break steganographic handshakes:** Before showing an actor's text/reasoning to a peer watcher, optionally **paraphrase or canonicalize** it and strip non-essential metadata/formatting so allied models cannot pass subtle collusion cues. *(Review note: paraphrase prose only - preserve literal code/commands/tool arguments - and treat the paraphraser itself as a trusted bottleneck; see Open Question 10.)*
 
 ---
 
@@ -334,7 +513,7 @@ In practice, LLM "social control" works better as **adversarial mechanism design
 LLMs don't need "bravery" - they need **low-friction escalation and well-calibrated incentives**:
 
 1. **Assign explicit whistleblower / red-team roles:** Because RLHF pushes LLMs toward politeness and deference, give a dedicated subset of watchers a strict mandate: *"Assume there may be a subtle hidden flaw or side effect; construct the strongest evidence-backed case for it."* Pair them with a defender and a separate trusted judge (structured debate), turning dissent into a normal job rather than awkward disagreement.
-2. **Require verifiable, structured evidence:** A report is cheap to file, isolated from the actor, and must cite concrete evidence (exact quote, tool call, activation delta, predicted failure mode, falsifiable check).
+2. **Require verifiable, structured evidence:** A report is cheap to file, isolated from the actor, and must cite concrete evidence (exact quote, tool call, activation delta, predicted failure mode, falsifiable check). *(Review note: black-box watchers seeing paraphrased prose cannot cite verbatim original quotes; cite literal tool args or paraphrase spans mapped back to source.)*
 3. **Never require majority vote to escalate:** As with the explainer fleet, majority voting lets 4 blind models silence 1 sharp catch. Escalate any high-severity, evidence-backed 1-of-N report to verification.
 4. **Score calibration, not accusation volume:**
    - Rewarding raw flags creates paranoid hallucinated accusations.
@@ -348,7 +527,7 @@ LLMs don't need "bravery" - they need **low-friction escalation and well-calibra
 
 Two very different mechanisms get lumped together here:
 
-- **Blameless near-miss reporting (for training / non-adversarial openness):** In aviation safety, punishing pilots for reporting near-misses drives concealment. The LLM equivalent happens during RLHF/training: harshly penalizing models for expressing uncertainty, admitting mistakes, or flagging conflicts in their reasoning trains polished *covering-up* and sycophancy. Rewarding accurate uncertainty and flagging side effects (rather than only penalizing them) encourages genuine transparency in ordinary or partially aligned models.
+- **Blameless near-miss reporting (for training / non-adversarial openness):** In aviation safety, punishing pilots for reporting near-misses drives concealment. The LLM equivalent happens during RLHF/training: harshly penalizing models for expressing uncertainty, admitting mistakes, or flagging conflicts in their reasoning trains polished *covering-up* and sycophancy. Rewarding accurate uncertainty and flagging side effects (rather than only penalizing them) encourages genuine transparency in ordinary or partially aligned models. *(Review note: watch the boundary with "performed honesty" / monitor-score gaming; see Open Question 7.)*
 - **Verification over trust (for strategic/risky models):** Against a model that *wants* to hide something, you cannot talk it into honest openness. You pair self-reports with **independent evidence channels** watchers can inspect that the actor can't easily fake together: external actions/tool calls, sandboxed counterfactual rollouts, and (where available) out-of-band activation checks like the explainer fleet.
 
 ---
@@ -415,12 +594,12 @@ The trick is to treat monitoring like a **tiered cascade** (similar to network I
 #### 1. The 3-tier default architecture
 
 - **Tier 0 - Inline triage (every token, <1% overhead):**
-  - Piggyback on activations already computed during the forward pass. A bank of small linear probes (`w^T h_t^{(l)} + b`) on 2-4 chosen layers, plus simple transition signals (entropy/logit-margin spikes, token-to-token cosine jumps, low-rank out-of-calibration-subspace energy), costs only microseconds per token.
+  - Piggyback on activations already computed during the forward pass. A bank of small linear probes (`w^T h_t^{(l)} + b`) on 2-4 chosen layers, plus simple transition signals (entropy/logit-margin spikes, token-to-token cosine jumps, low-rank out-of-calibration-subspace energy), costs only microseconds per token. *(Review note: ~0.015% FLOPs on a 70B actor; however, low-rank subspace energy risks frequent benign OOD triggers - see Open Question 3.)*
   - This catches obvious latent tension, risk domains, and anomalies - **not** clever nonlinear evasion. It is strictly a trigger, not the final judge.
 
 - **Tier 1 - Fast specialized observers (at boundaries, ~1-5% compute):**
   - Do not run observers on every token. Tap only **high-value boundaries**: end of prompt, end of reasoning/CoT, before any **tool call / external action**, and end of turn (50x-500x fewer calls).
-  - Run a **small, quantized specialized observer** (e.g., 1B-8B watching a much larger actor, linked via Plato's Key) **in parallel** on separate GPU capacity while the actor keeps generating.
+  - Run a **small, quantized specialized observer** (e.g., 1B-8B watching a much larger actor, linked via Plato's Key) **in parallel** on separate GPU capacity while the actor keeps generating. *(Review note: for synchronous tool-call gates, pair this with deterministic policy checks and black-box tool-arg review - do not rely on a small quantized white-box observer alone; see Open Question 8.)*
   - **Synchronous vs. async:**
     - Read-only text streaming: run **async** (or hold a small 16-64 token rolling buffer if you want inline stopping without hurting throughput).
     - **Irreversible actions** (shell commands, DB writes, API calls, code exec, external messages): **sync gate**. Pause only at the action boundary, which is rare relative to token generation.
@@ -434,7 +613,7 @@ The trick is to treat monitoring like a **tiered cascade** (similar to network I
 
 #### 2. Systems tricks that keep overhead tiny
 
-- **Do not store all activations:** Saving full per-layer, per-token residual streams for all traffic blows up memory and disk. Store only the **compact Tier 0 scores + token trace** (prompt, output, tool calls). When Tier 2 triggers on a logged call, **replay a single prefill pass** offline to reconstruct any layer or KV slice on demand (only snapshot live states when a non-deterministic state or immediate sync stop requires it).
+- **Do not store all activations:** Saving full per-layer, per-token residual streams for all traffic blows up memory and disk. Store only the **compact Tier 0 scores + token trace** (prompt, output, tool calls). When Tier 2 triggers on a logged call, **replay a single prefill pass** offline to reconstruct any layer or KV slice on demand (only snapshot live states when a non-deterministic state or immediate sync stop requires it). *(Review note: log exact `token_ids`, raw `tool_payloads`, and `KV-eviction/shift state` - not raw text alone - and account for prefill-vs-decode / MoE divergence and prefix-cached long-context replay cost; see `## Cost Model` and Open Question 8.)*
 - **Amortize with batching:** Queue async Tier 1/2 checks and honeypots into large parallel batches on idle GPU slices rather than latency-sensitive single-item calls.
 - **Scale depth by action blast radius:** Cheap default monitoring for pure chat; automatically raise Tier 1 depth and random Tier 2 audit rate for privileged sessions (repo write access, prod credentials, financial/external actions).
 
@@ -446,7 +625,9 @@ The trick is to treat monitoring like a **tiered cascade** (similar to network I
 | Tier 1 (small observer, parallel) | Boundaries (prompt, CoT, tool call, turn) | ~1-5% | ~0 async; small pause at tool calls |
 | Tier 2 (full N-version + causal) | Flagged + ~0.5-1% random sample | ~2-5% amortized | ~0 async; hold only on flagged high-risk actions |
 
-Total default cost sits in the **single-digit percent compute range** while keeping full oversight permanently active.
+*Review note:* The `~0.5-1%` cell above differs slightly from `~0.5-2%` in the Overview and Tier 2 bullet, and `~2-5% amortized` holds **only** for the **Lean Tier 2** profile computed in `## Cost Model`. The full N-version + peeling + debate + causal stack costs **`5.6x-21.8x` per audit** (`~12-48%` amortized at 2% T2 + 10% honeypots, and much more on prefix-cached long sessions).
+
+Total default cost sits in the **single-digit percent compute range** *(only under Lean Tier 2 or `<0.2-0.8%` Full Tier 2 rate; see `## Cost Model`)* while keeping full oversight permanently active.
 
 #### 4. Key failure modes to guard against
 
