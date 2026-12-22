@@ -231,6 +231,55 @@ Scaling to a **5,000B+ (`5T+`) actor with no visible thinking stream** changes t
 
 *(Paraphraser cost drops near `~0.01%` without CoT text, but black-box watchers lose all reasoning visibility. For `B-depth`, `GPU-eq` exceeds `B-lat` because `base_g = 1,600` is small relative to `64 x 150` white-box decode forks; heavy fork batching pushes `GPU-eq` toward the `FLOP-eq` floor.)*
 
+#### Matched-Width Observers With Narrower MLPs
+
+An alternative to projecting an actor's residual stream into a smaller observer width is to keep `d_obs = d_actor` while reducing the observer's MLP width. This preserves the full residual coordinate space, but attention and embeddings impose a substantial parameter floor.
+
+##### Parameter Math
+
+For a standard SwiGLU layer (`d_ff = (8/3)d`):
+
+- **GQA 8:1:** attention is `2.25 d^2` (22%); MLP is `8 d^2` (78%).
+- **MHA:** attention is `4 d^2` (33%); MLP is `8 d^2` (67%).
+
+Shrinking `d_ff` alone therefore tops out at roughly `3x-4.5x` savings, bounded by attention and embeddings. To make a matched-width observer substantially smaller, depth must also shrink; for very wide models, attention may need factorization with rank `r < 0.28 d` to beat the GQA 8:1 attention cost (`4 * 2dr < 2.25 d^2`).
+
+The estimates below use exact formulas with untied `V=128,256`. They also correct the earlier width estimate: under standard GQA 8:1 and SwiGLU ratios, `L=160, d=24,576` is only about `1.0T` dense parameters, not `5T`. A 5T dense model at `L=160` needs `d ≈ 55,040` (or `d ≈ 43,776` at `L=256`); a 200B-active MoE at `L=128` needs `d ≈ 12,288`.
+
+| Matched-width regime | Observer configuration (GQA 8:1) | Total parameters | % of actor | Attention + embedding floor |
+| --- | --- | ---: | ---: | ---: |
+| MoE 5T/200B (`d=12,288`, `L_act=128`) | `L=128, d_ff=2.67d` (full dense) | `201.3B` | `100.6%` | `46.6B (23.3%)` |
+|  | `L=128, d_ff=0.50d (6,144)` | `75.6B` | `37.8%` | `46.6B` |
+|  | `L=128, d_ff=0.25d (3,072)` | `61.1B` | `30.6%` | `46.6B` |
+|  | `L=32, d_ff=0.50d (6,144)` | `21.3B` | `10.6%` | `14.0B` |
+|  | `L=16, d_ff=0.50d (6,144)` | `12.2B` | `6.1%` | `8.6B` |
+| Dense 5T (`d=55,040`, `L_act=160`) | `L=160, d_ff=2.67d` (full dense) | `4,982.3B` | `99.6%` | `1,104.7B (22.1%)` |
+|  | `L=160, d_ff=0.50d (27,520)` | `1,831.8B` | `36.6%` | `1,104.7B` |
+|  | `L=160, d_ff=0.25d (13,760)` | `1,468.2B` | `29.4%` | `1,104.7B` |
+|  | `L=16, d_ff=0.50d (27,520)` | `195.9B` | `3.9%` | `123.2B` |
+|  | `L=16, r_attn=4096, d_ff=4096` | `53.8B` | `1.1%` | `43.0B (28.9B attn + 14.1B emb)` |
+
+Under MHA, the `d_ff=0` floors rise to `80.5B` at `L=128, d=12,288` and `1,952.9B` at `L=160, d=55,040`.
+
+##### Benefits
+
+- **No orthogonal-complement truncation:** Plato's Key can use a full-rank rotation `R^d -> R^d` instead of a lossy projection. Quiet, low-variance directions are not mathematically zeroed before the observer runs.
+- **Invertibility:** `Q^T` maps directions back without dropping coordinates (although calibration blind spots remain).
+- **Potential fit for oversight:** An observer may need lossless readout of active concepts more than it needs the factual capacity of a wide MLP.
+
+##### Limitations
+
+1. **Keeping all `d` dimensions does not unpack them:** `W_up` acts as a bank of matched filters that un-superposes tilted threads, while the MLP nonlinearity computes conjunctive features (`A AND B`). Shrinking `d_ff` too aggressively preserves the residual vector but reduces the nonlinear scratchpad needed to disentangle and combine superposed thoughts.
+2. **Underused dimensions still limit alignment:** A skinny-MLP model trained at `d=55,040` may not populate all coordinates with rich semantic geometry. Empty or underused dimensions give Plato's Key little to align, so the effective aligned space can remain low-rank.
+3. **Pretraining cost and diversity:** Open-weight `d=55,040` skinny-MLP base models are unlikely to be readily available. Training several unrelated custom-width families for oversight is expensive and forfeits the independent RLHF maturity of existing models.
+4. **Wide attention and KV costs remain:** Embeddings (`14.1B` parameters alone at `d≈55k`), attention matmuls, KV storage, and latent-injection bandwidth still scale with `d`.
+5. **The Tier 2 floor is unchanged:** One actor replay plus four causal checks still run on the 5T actor itself.
+
+##### Practical Hybrids to Test
+
+- **Layer-pruned, MLP-pruned same-lineage observer:** Start from a faithful actor checkpoint, keep 16-32 layers (or distill with frozen/shared residual coordinates), and prune inactive MLP neurons or experts (`d_ff` cut `4x-8x`). This preserves the actor's native residual basis without pretraining from scratch, making it a candidate for Pool 3 or Tier 1, but not an independent cross-family Pool 2 observer.
+- **Multi-view orthogonal patching:** Keep standard pretrained `d_obs < d_actor` models for cross-family diversity, but feed them `ceil(d_actor / d_obs)` complementary orthogonal projections of `h_actor` (e.g. 3 views for `12,288 -> 4,096`, 7 for `55,040 -> 8,192`) instead of one truncated view. Pair this with full-width linear probes or SAEs (`<0.5%` FLOPs). Conjunctive patterns split across views still require cross-view synthesis inside the observer.
+
 #### Key 5T+ Silent-Thinking Takeaways
 
 1. **Unbreakable `5.0x` Full Tier 2 floor (even at `10T+`):** `1` replay + `4` causal passes run on the actor itself, so Full Tier 2 cannot drop below **`11.0%`** amortized at `2.2%` effective T2 rate even if observers were free.
