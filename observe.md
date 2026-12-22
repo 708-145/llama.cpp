@@ -1,5 +1,48 @@
 # Conversation: Residual Stream, KV Cache, and Parallel Thought Readout
 
+## Open Questions
+
+The exchanges below are a discussion, not a resolution. These are the questions they leave open:
+
+#### 1. What counts as a "thread" - and is its decomposition identifiable?
+
+- A "thread" is not a useful unit for analysis. Any "thought" that leads to bad behavior needs to be detected independent of when and where it occurs.  
+- For extraction maybe the concept of "thread" is useful to find all potentially independent parallel thoughts.  
+
+#### 2. Are there dormant triggers?
+
+- Can a thread sit dormant in past KV entries for an entire rollout yet remain *conditionally* active - waiting for a future query token whose key matches it (e.g., a sleeper fact or trigger)?  
+
+#### 3. Is there a way to unlock Plato's key gaps?
+
+- A single snapshot $h_t^{(l)}$ already misses dormant KV entries and multi-step depth dynamics. For threads distributed across layers and tokens, what is the minimal slice of $(l, t)$ residual vectors and KV entries needed to capture them - and how do you locate it without exhaustively probing every $(l, t)$ pair?
+- Plato's Key aligns residual-stream hidden states via rotation + global scale. Does an analogous closed-form key work for **K and V caches** across model families with different RoPE schemes, head dimensions, GQA ratios, and QK-norms - or are cross-family explainers effectively limited to residual-stream patching?
+- Can a faithful explainer ever recover directions outside the span of the Plato's Key calibration set, and does high out-of-calibration-subspace energy actually predict missed risky threads (rather than harmless architectural noise)?
+
+#### 4. Can confabulation and missed signals actually be filtered?
+
+- Does the union + causal-verification pipeline separate real threads from confabulations in general, or does it break down for nonlinear circuits and **redundant/backup circuits** (where ablating one direction fails to change behavior, creating false negatives)?
+- Are blind/negative-control forks and prefix-blind forks sufficient to strip confabulation? What about confabulation triggered by **vector artifacts** (norm/rotation mismatch or out-of-distribution hidden states) - and the opposite risk, where prefix-blind forks drop real context-dependent threads?
+- Given superposition, does iterative peeling (projecting out loud threads) cleanly expose quiet threads, or does removing approximate directions leak into overlapping features and push $h_t^{(l)}$ off-manifold (raising confabulation)?
+- Where should the explainer fleet sit on the recall-precision curve before the causal stage drowns in false leads, and how should semantically equivalent reports from N explainers be clustered/deduplicated without collapsing distinct rare catches?
+
+#### 5. Control = Detection + Explanation
+
+- The first step is to detect wrong thoughts. Those can come in two flavors:
+   - the model "knows" it is wrong but hides the thought
+     - Open: Does this show up in active concepts like "fraud", "betrayal", etc and can be detected by a faithful observer?
+   - the model is "unaware" of the wrongness and it's a side effect of another task
+     - regular introspection breaking the "flow" to watch out for alignment and consequences
+     - Open: Does this bring the wrongness into the active concepts?
+- Even when Plato's Key aligns shared semantic concepts, can a cross-family explainer interpret **model-specific control signals** (pointers, scratchpad registers, or trigger directions for a downstream circuit that exists only in the risky model's weights)?
+- 
+
+#### 6. How to keep the risky model unaware of the detection?
+
+- It's important that the detection and explanation is never a training signal for the risky model. Open: How to keep the detection and explanation out of the training data?  
+- If a risky model is trained under pressure against an N-version explainer fleet, can it push risky reasoning outside the calibration subspace, spread it across layers/tokens/nonlinear MLPs, or adopt steganographic latent representations that stay benign under patching?
+- Open: If it can't be kept a secret, can it be designed in a way that the risky model cannot use that fact and cannot work around it?
+
 ## Exchange 1
 
 ### User
