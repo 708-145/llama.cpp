@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cinttypes>
+#include <cstring>
 #include <memory>
 
 #define CHECK(condition) do { \
