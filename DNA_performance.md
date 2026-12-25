@@ -272,6 +272,52 @@ speedup. They are particularly sensitive to the batch guard and calibration
 phase, since the 512-token calibration interval leaves little or no time for
 DNA prediction in short pp512 runs.
 
+#### Isolated down-projection measurements (2026-12-25)
+
+Platform: Ook, Ryzen 9 5900X 12-Core/24-thread CPU, Linux, build
+`f79a97947` (`12316`). The isolated benchmark uses 4096 neurons, 4160 padded
+embedding weights, 26 160-weight output tiles, 100 iterations, and synthetic
+IQ3_CXS2 down blocks. It calls only
+`dna_iq3_cxs2_down_tile_accum()` or
+`dna_iq3_cxs2_down_tile_accum_avx2()`, with worker threads partitioning output
+tiles. It excludes routing, gate/up, calibration, graph construction, and
+end-to-end inference. Raw output:
+`/media/tobiulla/Ook1/dna-down-isolated-20261225.txt`.
+
+The benchmark is in [tests/test-dna-down-bench.cpp](tests/test-dna-down-bench.cpp)
+and is built as `test-dna-down-bench`. Build it with
+`cmake --build build --target test-dna-down-bench`, then run for example:
+
+```bash
+./build/bin/test-dna-down-bench \
+  --neurons 4096 \
+  --embd 4160 \
+  --iterations 100 \
+  --threads 1,4,8,10,12,16,24 \
+  --active 1,5,10,20,50,100
+```
+
+Best isolated wall time for each active fraction, across 1, 4, 8, 10, 12, 16,
+and 24 worker threads:
+
+| active | scalar best | scalar t/iteration | scalar Gweights/s | AVX2 best | AVX2 t/iteration | AVX2 Gweights/s | AVX2/scalar |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1% | 1 thread | 459.5 us | 0.371 | 1 thread | 59.94 us | 2.846 | 7.67x |
+| 5% | 10 threads | 510.5 us | 1.671 | 4 threads | 125.2 us | 6.811 | 7.80x |
+| 10% | 12 threads | 689.0 us | 2.475 | 8 threads | 172.3 us | 9.897 | 5.22x |
+| 20% | 16 threads | 1.027 ms | 3.319 | 10 threads | 233.2 us | 14.609 | 5.10x |
+| 50% | 16 threads | 1.969 ms | 4.328 | 16 threads | 377.5 us | 22.569 | 5.22x |
+| 100% | 24 threads | 3.653 ms | 4.664 | 10 threads | 503.1 us | 33.870 | 9.05x |
+
+The AVX2 sparse-down kernel is substantially faster than scalar at every
+measured active fraction. Its strongest wall-time scaling is in the 50–100%
+range, while low active fractions peak with 1–4 threads and are degraded by
+additional thread creation and tile partition overhead.
+
+At 100% active, the isolated AVX2 kernel peaks at 10 threads (503 us,
+33.87 Gweights/s). Scaling remains strong through 10 threads, with 24 threads
+slightly slower (671 us) due to CPU concurrency effects.
+
 ### Future topics
 
 - [ ] Use sparsity inside matrix-matrix multiplication operations.
