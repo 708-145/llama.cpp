@@ -23,10 +23,22 @@ Enable it for `llama-server`:
 llama-server -m model.gguf --measure --parallel 1
 ```
 
+Enable it for `llama-bench`:
+
+```bash
+llama-bench -m model.gguf -p 128 -n 0 -r 1 --measure
+```
+
 `llama-cli` prints processed-weight counts after each completed response. On
 exit it prints the accumulated MoE expert report if the model uses MoE. The
-server includes measurement metadata in the completed response; streamed
-responses put it on the terminal chunk.
+server logs the processed-weight counts and cumulative MoE expert usage at
+response completion, and includes the same measurement metadata in the
+response; streamed responses put metadata on the terminal chunk.
+`llama-bench` prints counts and used expert statistics to stderr after each
+benchmark repetition, leaving its selected stdout output format unchanged. Its
+warmup run is excluded, and large counts use the same `G`/`T` abbreviations as
+`llama-cli`. Since `--measure` writes diagnostics to stderr, it cannot be
+combined with `--output-err`.
 
 The current server implementation requires `--parallel 1` and speculative
 decoding disabled. It rejects other configurations rather than attribute

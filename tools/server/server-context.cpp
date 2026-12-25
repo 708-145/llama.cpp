@@ -2735,6 +2735,30 @@ private:
             for (size_t i = 0; i < moe_count; ++i) {
                 res->measure_moe.push_back(llama_measure_get_moe(ctx_tgt, i));
             }
+
+            SRV_INF("processed weights for task %d:\n"
+                    "  MLP up:     %" PRIu64 "\n"
+                    "  MLP gate:   %" PRIu64 "\n"
+                    "  MLP down:   %" PRIu64 "\n"
+                    "  Attention:  %" PRIu64 "\n",
+                    slot.task->id,
+                    res->measure_stats.mlp_up,
+                    res->measure_stats.mlp_gate,
+                    res->measure_stats.mlp_down,
+                    res->measure_stats.attention);
+
+            bool printed_moe_header = false;
+            for (const llama_measure_moe_stats & expert : res->measure_moe) {
+                if (expert.selections == 0) {
+                    continue;
+                }
+                if (!printed_moe_header) {
+                    SRV_INF("%s", "MoE expert usage (cumulative):\n");
+                    printed_moe_header = true;
+                }
+                SRV_INF("  layer %2d expert %2d: selections=%" PRIu64 " usage=%.2f%% avg_contribution=%.6f\n",
+                        expert.il, expert.expert, expert.selections, 100.0 * expert.usage, expert.avg_contribution);
+            }
             llama_measure_reset_response(ctx_tgt);
         }
 

@@ -374,6 +374,7 @@ struct cmd_params {
     bool                             verbose;
     bool                             progress;
     bool                             no_warmup;
+    bool                             measure;
     output_formats                   output_format;
     output_formats                   output_format_stderr;
 };
@@ -420,6 +421,7 @@ static const cmd_params cmd_params_defaults = {
     /* verbose              */ false,
     /* progress             */ false,
     /* no_warmup            */ false,
+    /* measure              */ false,
     /* output_format        */ MARKDOWN,
     /* output_format_stderr */ NONE,
 };
@@ -440,6 +442,7 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -v, --verbose                               verbose output\n");
     printf("  --progress                                  print test progress indicators\n");
     printf("  --no-warmup                                 skip warmup runs before benchmarking\n");
+    printf("  --measure                                   report processed weights and MoE expert usage\n");
     printf("  -fitt, --fit-target <MiB>                   fit model to device memory with this margin per device in MiB (default: off)\n");
     printf("  -fitc, --fit-ctx <n>                        minimum ctx size for --fit-target (default: 0)\n");
     if (llama_supports_rpc()) {
@@ -509,6 +512,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     params.delay                = cmd_params_defaults.delay;
     params.progress             = cmd_params_defaults.progress;
     params.no_warmup            = cmd_params_defaults.no_warmup;
+    params.measure              = cmd_params_defaults.measure;
     params.offline              = cmd_params_defaults.offline;
 
     if (const char * env = getenv("HF_TOKEN")) {
@@ -1027,6 +1031,8 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 params.progress = true;
             } else if (arg == "--no-warmup") {
                 params.no_warmup = true;
+            } else if (arg == "--measure") {
+                params.measure = true;
             } else if (arg == "-fitt" || arg == "--fit-target") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -2192,6 +2198,39 @@ static bool test_gen(llama_context * ctx, int n_gen, int n_threads) {
     return true;
 }
 
+static void print_measurement(const llama_context * ctx, const int repetition) {
+    const llama_measure_stats stats = llama_measure_get_stats(ctx);
+    const auto format_count = [](uint64_t count) {
+        if (count >= 1000000000000ULL) {
+            return string_format("%.2fT", (double) count / 1000000000000.0);
+        }
+        if (count >= 1000000000ULL) {
+            return string_format("%.2fG", (double) count / 1000000000.0);
+        }
+        return std::to_string(count);
+    };
+    fprintf(stderr, "llama-bench measurement (repetition %d):\n", repetition);
+    fprintf(stderr, "  processed weights:\n");
+    fprintf(stderr, "    MLP up:     %s\n", format_count(stats.mlp_up).c_str());
+    fprintf(stderr, "    MLP gate:   %s\n", format_count(stats.mlp_gate).c_str());
+    fprintf(stderr, "    MLP down:   %s\n", format_count(stats.mlp_down).c_str());
+    fprintf(stderr, "    Attention:  %s\n", format_count(stats.attention).c_str());
+
+    bool printed_moe_header = false;
+    for (size_t i = 0; i < llama_measure_get_moe_count(ctx); ++i) {
+        const llama_measure_moe_stats expert = llama_measure_get_moe(ctx, i);
+        if (expert.selections == 0) {
+            continue;
+        }
+        if (!printed_moe_header) {
+            fprintf(stderr, "  MoE expert usage:\n");
+            printed_moe_header = true;
+        }
+        fprintf(stderr, "    layer %2d expert %2d: selections=%" PRIu64 " usage=%.2f%% avg_contribution=%.6f\n",
+                expert.il, expert.expert, expert.selections, 100.0 * expert.usage, expert.avg_contribution);
+    }
+}
+
 static void llama_null_log_callback(enum ggml_log_level level, const char * text, void * user_data) {
     if (level == GGML_LOG_LEVEL_ERROR) {
         fprintf(stderr, "%s", text);
@@ -2242,6 +2281,10 @@ int llama_bench(int argc, char ** argv) {
     ggml_backend_load_all();
 
     cmd_params params = parse_cmd_params(argc, argv);
+    if (params.measure && params.output_format_stderr != NONE) {
+        fprintf(stderr, "error: --measure writes diagnostics to stderr and cannot be combined with --output-err\n");
+        return 1;
+    }
 
     auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     if (!cpu_dev) {
@@ -2296,6 +2339,7 @@ int llama_bench(int argc, char ** argv) {
         }
         auto mparams = inst.to_llama_mparams();
         auto cparams = inst.to_llama_cparams();
+        cparams.measure = params.measure;
 
         bool do_fit = inst.fit_target != cmd_params_defaults.fit_params_target[0] ||
                       inst.fit_min_ctx != cmd_params_defaults.fit_params_min_ctx[0];
@@ -2429,6 +2473,9 @@ int llama_bench(int argc, char ** argv) {
         }
 
         for (int i = 0; i < params.reps; i++) {
+            if (params.measure) {
+                llama_measure_reset_run(ctx);
+            }
             llama_memory_clear(llama_get_memory(ctx), false);
 
             if (t.n_depth > 0) {
@@ -2499,6 +2546,9 @@ int llama_bench(int argc, char ** argv) {
 
             uint64_t t_ns = get_time_ns() - t_start;
             t.samples_ns.push_back(t_ns);
+            if (params.measure) {
+                print_measurement(ctx, i + 1);
+            }
         }
 
         if (p) {
