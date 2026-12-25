@@ -522,9 +522,12 @@ The following restrictions are currently enforced. Each has a corresponding TODO
 | 10 ✅ | **Stats print only at context destruction** — previous: `LLAMA_DNA_VERBOSE=1` only printed at destruction, no per-turn stats. | ✅ Fixed: server-side per-turn `LLAMA_LOG_INFO` in `server_slot::print_timings()` (`tools/server/server-context.cpp`) via `llama_dna::get_stats()` (`src/llama-dna.cpp`) and `llama_get_dna()` (`include/llama.h`, `src/llama.cpp`, `src/llama-context.cpp`). Shows on/off per layer, calibration `done/total` with phase breakdown, and prediction min/avg/max active fraction. Visible with `-lv 3` (INFO). |
 | 11 ✅ | ~~**`--no-repack` referenced in the env table does not exist**~~ — The flag now exists (`common/arg.cpp:2395` `-nr`/`--no-repack`); it gates the CPU repack extra-buffer (`use_extra_bufts`, default on). DNA forces `--no-repack` on (`common/arg.cpp:917` post-parse: `params.no_extra_bufts = true`, so `use_extra_bufts=false` down to `make_cpu_buft_list`, `src/llama-model.cpp:1262`), and throws if the user supplied an incompatible explicit override. | ✅ Fixed: `--dna` defaults `--load-mode=mmap` and `--no-repack` via parse-time mutation in `common/arg.cpp` (before `common_model_params_to_llama`, which also asserts the invariants). DNA no longer depends on the user remembering `--no-repack`. `--fit` still correctly forces `no_alloc=true` for probe measurement only; the `no_alloc` workaround (`--fit off`) is orthogonal. |
 | 12 ✅ | **mmap mode** | Works today via `CPU_Mapped` buffer (`ggml/src/ggml-backend.cpp:2958`), which DNA whitelists (`src/llama-dna.cpp:284`), so `w->data` reads valid bytes via the mapping. Remaining gap is sparse/lazy I/O: `lazy_mode` (`TENSOR_READ_LAZY`, `common/arg.cpp:2681`, `src/llama-model-loader.cpp:1183`, requires mmap) and per-neuron unmapping (`unmap_weight`, `src/llama-model-loader.cpp:1620`) are not implemented for DNA, so silent rows still cost a page fault per touch and a cold neuron's 4K page is only skipped if never touched. | TODO: per-neuron read path / `madvise(DONTNEED)` for silent rows; today DNA reads `w->data` rows directly and will fault any touched page. |
-| 13 ⏳ | **Weight-processing and MoE observation** | `--measure` is specified but not implemented. Counts must cover MLP up/gate/down and attention weight processing per completed response, with DNA active-neuron counts instead of dense full-neuron counts. MoE runs must additionally report per-layer/per-expert selection count, usage, and average normalized router contribution at run completion. | TODO: implement CLI/API counters and per-response/per-run reporting. |
+| 13 ✅ | **Weight-processing and MoE observation** | `--measure` reports per-response MLP up/gate/down and attention processed-weight counts, and accumulates per-layer/per-expert MoE selections and router contributions. | Implemented in the CLI/server and public context API. DNA active-neuron counts are included. Ook smoke-tested with both dense inference and DNA prediction; current server limitation: `--parallel 1`, speculative decoding disabled. See the measurement specification and test results below. |
 
 ### Weight-processing observation specification
+
+For usage, API details, limitations, and Ook validation results, see
+[measure.md](./measure.md).
 
 Add a `--measure` CLI flag for observing the actual weights processed while
 matrix-multiply operations execute for a response. `--measure` is independent
@@ -538,6 +541,10 @@ finishes and reset for the next response. Warmup/graph-probe execution must not
 be included. Parallel or speculative decoding paths must account for all
 weight-processing work actually evaluated for the response, including rejected
 draft work.
+
+The current server implementation requires `--parallel 1` and speculative
+decoding disabled while `--measure` is enabled. It rejects configurations that
+cannot yet attribute work to a single response.
 
 Counts are number of weight elements processed across the response, not logical
 matmul operation counts:
@@ -665,3 +672,22 @@ generation, and speculative draft verification. Rejected draft tokens that are
 not used by the main response do not contribute expert usage.
 
 Per layer the runtime state holds the packed gate (1 + 16/B bpw), the transposed f16 copy of W_down (2 bpw) and the per-neuron `med`, `band`, `mu` plus `c0`. Calibration messages are logged at info level (`--verbose` in the tools).
+
+### Ook smoke test (Gemma-4 E2B, 2026-12-25)
+
+Ran `llama-cli` on Ook with `gemma-4-E2B-it-UD-IQ3_XXS.gguf`, prompt `OK`,
+`-n 4 --single-turn --threads 8 -c 512 -b 128 -ub 128`, and `--measure`.
+The DNA run additionally used `--dna` and `LLAMA_DNA_CALIB=1`; the dense
+baseline omitted both. Both runs exited successfully.
+
+| Mode | MLP up | MLP gate | MLP down | Attention |
+|---|---:|---:|---:|---:|
+| Dense | 5.66G | 5.66G | 5.66G | 3.96G |
+| DNA + measure | 4.11G | 4.11G | 4.10G | 3.96G |
+
+The DNA log reported prediction on all 35 layers, with 20 predicted tokens and
+an average active fraction of 65.0% (minimum 39.2%, maximum 75.7%). The lower
+MLP counts, with unchanged attention counts, are consistent with DNA skipping
+inactive MLP neurons. This is a short instrumentation smoke test, not a
+performance benchmark or an accuracy evaluation. It covers dense DNA only;
+DNA does not currently support MoE.

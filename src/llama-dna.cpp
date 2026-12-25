@@ -104,6 +104,9 @@ struct llama_dna_layer {
 
     std::atomic<uint64_t> pred_tok{0};
     std::atomic<uint64_t> pred_act{0};
+    std::atomic<uint64_t> meas_mlp_up{0};
+    std::atomic<uint64_t> meas_mlp_gate{0};
+    std::atomic<uint64_t> meas_mlp_down{0};
 
     // wall time of thread 0 in each op, for the verbose stats
     int64_t t_observe_us = 0;
@@ -1044,6 +1047,9 @@ llama_dna_stats llama_dna::get_stats() const {
             continue;
         }
         s.n_layers_on++;
+        s.meas_mlp_up += L->meas_mlp_up.load();
+        s.meas_mlp_gate += L->meas_mlp_gate.load();
+        s.meas_mlp_down += L->meas_mlp_down.load();
         switch (L->phase) {
             case LLAMA_DNA_PHASE_STATS:
                 s.n_phase_stats++;
@@ -1098,6 +1104,16 @@ llama_dna_stats llama_dna::get_stats() const {
         s.act_avg = n > 0 ? sum / n : 0.0;
     }
 
+    for (const auto & [key, M] : moe_layers) {
+        if (!M) continue;
+        for (llama_dna_layer * L : M->experts) {
+            if (!L) continue;
+            s.meas_mlp_up += L->meas_mlp_up.load();
+            s.meas_mlp_gate += L->meas_mlp_gate.load();
+            s.meas_mlp_down += L->meas_mlp_down.load();
+        }
+    }
+
     return s;
 }
 
@@ -1111,6 +1127,26 @@ bool llama_dna::moe_is_predict(const llama_dna_moe_layer * moe) {
         }
     }
     return true;
+}
+
+void llama_dna::reset_measurement() {
+    for (const auto & [gate, L] : layers) {
+        if (L) {
+            L->meas_mlp_up.store(0);
+            L->meas_mlp_gate.store(0);
+            L->meas_mlp_down.store(0);
+        }
+    }
+    for (const auto & [key, M] : moe_layers) {
+        if (!M) continue;
+        for (llama_dna_layer * L : M->experts) {
+            if (L) {
+                L->meas_mlp_up.store(0);
+                L->meas_mlp_gate.store(0);
+                L->meas_mlp_down.store(0);
+            }
+        }
+    }
 }
 
 void llama_dna::print_turn_stats() const {
@@ -1332,6 +1368,10 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
     }
 
     L.pred_act += n_act;
+    if (L.params->measure) {
+        L.meas_mlp_up += (uint64_t) n_act * (uint64_t) L.n_embd;
+        L.meas_mlp_gate += (uint64_t) n_act * (uint64_t) L.n_embd;
+    }
     if (ith == 0) {
         L.pred_tok += n_tokens;
         L.t_route_us += ggml_time_us() - t_start;
@@ -1372,6 +1412,9 @@ void llama_dna::op_down(ggml_tensor * dst, int ith, int nth, void * userdata) {
                     d[i],
                 });
             }
+        }
+        if (ith == 0 && L.params->measure) {
+            L.meas_mlp_down += (uint64_t) active_neurons.size() * (uint64_t) L.n_embd;
         }
 
         for (size_t tile = tile_0; tile < tile_1; ++tile) {

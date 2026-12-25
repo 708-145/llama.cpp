@@ -439,6 +439,10 @@ struct server_task_result_cmpl_final : server_task_result {
     std::vector<common_chat_msg_diff> oaicompat_msg_diffs; // to be populated by update()
     bool is_updated = false;
 
+    bool measure = false;
+    llama_measure_stats measure_stats;
+    std::vector<llama_measure_moe_stats> measure_moe;
+
     // for OpenAI Responses API
     std::string oai_resp_id;
     std::string oai_resp_reasoning_id;

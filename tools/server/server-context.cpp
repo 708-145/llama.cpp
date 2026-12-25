@@ -1230,6 +1230,11 @@ private:
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
         const bool has_spec = has_draft || spec_mtp;
 
+        if (params.measure && (params.n_parallel != 1 || has_spec)) {
+            SRV_ERR("%s", "--measure currently requires --parallel 1 and speculative decoding disabled\n");
+            return false;
+        }
+
         if (callback_state) {
             std::vector<std::string> stages = {"text_model"};
             if (has_spec) {
@@ -2452,6 +2457,17 @@ private:
         res->res_type          = slot.task->params.res_type;
         res->oaicompat_model   = slot.task->params.oaicompat_model;
         res->oaicompat_cmpl_id = slot.task->params.oaicompat_cmpl_id;
+
+        if (ctx_tgt && params_base.measure) {
+            res->measure = true;
+            res->measure_stats = llama_measure_get_stats(ctx_tgt);
+            const size_t moe_count = llama_measure_get_moe_count(ctx_tgt);
+            res->measure_moe.reserve(moe_count);
+            for (size_t i = 0; i < moe_count; ++i) {
+                res->measure_moe.push_back(llama_measure_get_moe(ctx_tgt, i));
+            }
+            llama_measure_reset_response(ctx_tgt);
+        }
 
         // populate res.probs_output
         if (slot.task->params.sampling.n_probs > 0) {

@@ -14,6 +14,7 @@
 
 #include <array>
 #include <map>
+#include <mutex>
 #include <vector>
 
 struct llama_model;
@@ -65,6 +66,11 @@ struct llama_context {
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
     const llama_dna     * get_dna()     const;
+    llama_measure_stats get_measure_stats() const;
+    void reset_measure_response();
+    void reset_measure_run();
+    size_t get_measure_moe_count() const;
+    llama_measure_moe_stats get_measure_moe(size_t index) const;
 
     ggml_backend_sched_t get_sched() const;
 
@@ -319,6 +325,7 @@ private:
 
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
+    static bool measure_eval_callback(ggml_tensor * tensor, bool ask, void * user_data);
 
     // ggml_backend_sched realloc callback, counts and traces the graph reallocations of this context
     static void sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data);
@@ -351,6 +358,14 @@ private:
     llama_moe_cache_ptr moe_cache;
 
     std::unique_ptr<llama_dna> dna; // cparams.dna
+
+    llama_measure_stats measurement{};
+    mutable std::mutex measurement_mutex;
+    std::map<std::pair<int32_t, int32_t>, llama_measure_moe_stats> moe_measurement;
+    std::map<int32_t, std::vector<int32_t>> moe_pending_ids;
+    std::map<int32_t, std::vector<float>> moe_pending_weights;
+    std::map<int32_t, int32_t> moe_pending_n_experts;
+    std::map<int32_t, int32_t> moe_pending_n_tokens;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};

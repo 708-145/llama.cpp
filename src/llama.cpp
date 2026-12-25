@@ -101,6 +101,31 @@ const void * llama_get_dna(const struct llama_context * ctx) {
     return ctx ? ctx->get_dna() : nullptr;
 }
 
+llama_measure_stats llama_measure_get_stats(const struct llama_context * ctx) {
+    return ctx ? ctx->get_measure_stats() : llama_measure_stats{};
+}
+
+void llama_measure_reset_response(struct llama_context * ctx) {
+    if (ctx) {
+        ctx->reset_measure_response();
+    }
+}
+
+void llama_measure_reset_run(struct llama_context * ctx) {
+    if (ctx) {
+        ctx->reset_measure_run();
+    }
+}
+
+size_t llama_measure_get_moe_count(const struct llama_context * ctx) {
+    return ctx ? ctx->get_measure_moe_count() : 0;
+}
+
+llama_measure_moe_stats llama_measure_get_moe(
+        const struct llama_context * ctx, size_t index) {
+    return ctx ? ctx->get_measure_moe(index) : llama_measure_moe_stats{};
+}
+
 bool llama_supports_mlock(void) {
     return llama_mlock::SUPPORTED;
 }

@@ -56,6 +56,9 @@ struct llama_dna_stats {
     double act_max = 0.0;
     double act_avg = 0.0;
     uint64_t pred_tokens = 0;
+    uint64_t meas_mlp_up = 0;
+    uint64_t meas_mlp_gate = 0;
+    uint64_t meas_mlp_down = 0;
 };
 
 // predictor kind: kQuant = re-quantized gate weights in any ggml type with a CPU
@@ -84,6 +87,7 @@ struct llama_dna_params {
     int      zmode      = 0;     // 0: band = thresh * mean |g~|, 1: band = thresh * per-neuron std of g~
     int      max_batch  = 32;    // larger batches use the dense FFN, skipping neurons only pays off when memory bound
     int      verbose    = 0;
+    bool     measure    = false;
     enum llama_dna_pred_kind pred_kind = LLAMA_DNA_PRED_QUANT;
     enum ggml_type           pred_type = GGML_TYPE_IQ4_XS; // quant predictor type
 
@@ -157,6 +161,7 @@ public:
     void print_stats() const;
     void print_turn_stats() const;
     llama_dna_stats get_stats() const;
+    void reset_measurement();
 
     const llama_dna_params params;
 

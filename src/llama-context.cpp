@@ -218,6 +218,7 @@ llama_context::llama_context(
     cparams.embeddings              = params.embeddings;
     cparams.dna                     = params.dna;
     cparams.dna_pred                = params.dna_pred;
+    cparams.measure                 = params.measure;
     cparams.embeddings_nextn        = false;
     cparams.embeddings_nextn_masked = false;
     cparams.offload_kqv             = params.offload_kqv;
@@ -626,6 +627,7 @@ llama_context::llama_context(
             if (cparams.dna_pred) {
                 dna_params.set_pred_from_name(cparams.dna_pred); // CLI --dnapred overrides LLAMA_DNA_PRED
             }
+            dna_params.measure = cparams.measure;
             dna = std::make_unique<llama_dna>(model, backend_cpu, dna_params);
         }
 
@@ -1023,6 +1025,58 @@ const llama_cparams & llama_context::get_cparams() const {
 
 const llama_dna * llama_context::get_dna() const {
     return dna.get();
+}
+
+llama_measure_stats llama_context::get_measure_stats() const {
+    std::lock_guard<std::mutex> lock(measurement_mutex);
+    llama_measure_stats result = measurement;
+    if (dna) {
+        const llama_dna_stats ds = dna->get_stats();
+        result.mlp_up += ds.meas_mlp_up;
+        result.mlp_gate += ds.meas_mlp_gate;
+        result.mlp_down += ds.meas_mlp_down;
+    }
+    return result;
+}
+
+void llama_context::reset_measure_response() {
+    std::lock_guard<std::mutex> lock(measurement_mutex);
+    measurement = {};
+    moe_pending_ids.clear();
+    moe_pending_weights.clear();
+    moe_pending_n_experts.clear();
+    moe_pending_n_tokens.clear();
+    if (dna) {
+        dna->reset_measurement();
+    }
+}
+
+void llama_context::reset_measure_run() {
+    reset_measure_response();
+    std::lock_guard<std::mutex> lock(measurement_mutex);
+    moe_measurement.clear();
+}
+
+size_t llama_context::get_measure_moe_count() const {
+    std::lock_guard<std::mutex> lock(measurement_mutex);
+    return moe_measurement.size();
+}
+
+llama_measure_moe_stats llama_context::get_measure_moe(size_t index) const {
+    std::lock_guard<std::mutex> lock(measurement_mutex);
+    if (index >= moe_measurement.size()) {
+        return {};
+    }
+    auto it = moe_measurement.begin();
+    std::advance(it, index);
+    llama_measure_moe_stats result = it->second;
+    result.usage = result.total_selections > 0
+        ? (double) result.selections / (double) result.total_selections
+        : 0.0;
+    result.avg_contribution = result.selections > 0
+        ? result.total_contribution / (double) result.selections
+        : 0.0;
+    return result;
 }
 
 ggml_backend_sched_t llama_context::get_sched() const {
@@ -1885,7 +1939,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
-        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        ggml_backend_sched_set_eval_callback(
+            sched.get(),
+            cparams.measure ? measure_eval_callback : cparams.cb_eval,
+            cparams.measure ? this : cparams.cb_eval_user_data);
 
         //const auto t_start_us = ggml_time_us();
 
@@ -3287,6 +3344,187 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     return true;
 }
 
+bool llama_context::measure_eval_callback(ggml_tensor * tensor, bool ask, void * user_data) {
+    llama_context * ctx = (llama_context *) user_data;
+    bool result = true;
+    if (ctx->cparams.cb_eval) {
+        result = ctx->cparams.cb_eval(tensor, ask, ctx->cparams.cb_eval_user_data);
+    }
+    if (!ctx->cparams.measure || ctx->cparams.warmup) {
+        return result;
+    }
+    const char * name = ggml_get_name(tensor);
+    if (!name) {
+        return ask ? result || tensor->op == GGML_OP_MUL_MAT_ID : result;
+    }
+
+    auto parse_layer = [](const char * name) -> int32_t {
+        const char * dash = std::strrchr(name, '-');
+        if (!dash) return -1;
+        char * end = nullptr;
+        long il = std::strtol(dash + 1, &end, 10);
+        return end && *end == '\0' ? (int32_t) il : -1;
+    };
+
+    const bool moe_topk = std::strstr(name, "ffn_moe_topk");
+    const bool moe_weights =
+        std::strstr(name, "ffn_moe_weights") && tensor->type == GGML_TYPE_F32;
+    const bool moe_down =
+        std::strncmp(name, "ffn_moe_down-", 13) == 0 ||
+        std::strncmp(name, "dna_moe_down-", 13) == 0;
+    const bool needs_tensor_data =
+        tensor->op == GGML_OP_MUL_MAT_ID || moe_topk || moe_weights || moe_down;
+
+    if (ask) {
+        std::lock_guard<std::mutex> lock(ctx->measurement_mutex);
+        if (tensor->op == GGML_OP_MUL_MAT && tensor->src[0] && tensor->src[1]) {
+            const char * wname = ggml_get_name(tensor->src[0]);
+            if (wname) {
+                const uint64_t n_in = (uint64_t) tensor->src[0]->ne[0];
+                const uint64_t n_out = (uint64_t) tensor->src[0]->ne[1];
+                const uint64_t n_tokens = (uint64_t) tensor->src[1]->ne[1] *
+                    (uint64_t) tensor->src[1]->ne[2] * (uint64_t) tensor->src[1]->ne[3];
+
+                if (std::strstr(wname, "ffn_gate_up")) {
+                    ctx->measurement.mlp_gate += n_tokens * n_in * (n_out / 2);
+                    ctx->measurement.mlp_up   += n_tokens * n_in * (n_out / 2);
+                } else if (std::strstr(wname, "ffn_up")) {
+                    ctx->measurement.mlp_up += n_tokens * n_in * n_out;
+                } else if (std::strstr(wname, "ffn_gate")) {
+                    ctx->measurement.mlp_gate += n_tokens * n_in * n_out;
+                } else if (std::strstr(wname, "ffn_down")) {
+                    ctx->measurement.mlp_down += n_tokens * n_in * n_out;
+                }
+
+                const bool attention =
+                    std::strstr(wname, "attn_q") ||
+                    std::strstr(wname, "attn_k") ||
+                    std::strstr(wname, "attn_v") ||
+                    std::strstr(wname, "attn_output") ||
+                    std::strstr(wname, "attn_out") ||
+                    std::strstr(wname, "attn_qkv") ||
+                    std::strstr(wname, ".wq.") ||
+                    std::strstr(wname, ".wk.") ||
+                    std::strstr(wname, ".wv.") ||
+                    std::strstr(wname, ".wo.") ||
+                    std::strstr(wname, ".wqkv.");
+                if (attention) {
+                    ctx->measurement.attention += n_tokens * n_in * n_out;
+                }
+            }
+        }
+        return result || needs_tensor_data;
+    }
+
+    std::lock_guard<std::mutex> lock(ctx->measurement_mutex);
+
+    auto read_tensor = [](const ggml_tensor * src, void * dst, size_t size) {
+        if (!src || !src->buffer || !ggml_is_contiguous(src) || ggml_nbytes(src) != size) {
+            return false;
+        }
+        ggml_backend_tensor_get(src, dst, 0, size);
+        return true;
+    };
+
+    if (tensor->op == GGML_OP_MUL_MAT_ID && tensor->src[0] && tensor->src[1] && tensor->src[2]) {
+        const char * wname = ggml_get_name(tensor->src[0]);
+        if (wname) {
+            int64_t n_slots = ggml_nelements(tensor->src[2]);
+            if (tensor->src[2]->type == GGML_TYPE_I32) {
+                std::vector<int32_t> ids((size_t) n_slots);
+                if (read_tensor(tensor->src[2], ids.data(), ggml_nbytes(tensor->src[2]))) {
+                    n_slots = (int64_t) std::count_if(ids.begin(), ids.end(), [](int32_t id) { return id >= 0; });
+                }
+            }
+            const int64_t n_in = tensor->src[0]->ne[0];
+            const int64_t n_out = tensor->src[0]->ne[1];
+
+            if (std::strstr(wname, "ffn_gate_up_exps")) {
+                ctx->measurement.mlp_gate += (uint64_t) n_slots * (uint64_t) n_in * (uint64_t) (n_out / 2);
+                ctx->measurement.mlp_up   += (uint64_t) n_slots * (uint64_t) n_in * (uint64_t) (n_out / 2);
+            } else if (std::strstr(wname, "ffn_up")) {
+                ctx->measurement.mlp_up += (uint64_t) n_slots * (uint64_t) n_in * (uint64_t) n_out;
+            } else if (std::strstr(wname, "ffn_gate")) {
+                ctx->measurement.mlp_gate += (uint64_t) n_slots * (uint64_t) n_in * (uint64_t) n_out;
+            } else if (std::strstr(wname, "ffn_down")) {
+                ctx->measurement.mlp_down += (uint64_t) n_slots * (uint64_t) n_in * (uint64_t) n_out;
+            }
+        }
+    }
+
+    if (moe_topk) {
+        const int32_t il = parse_layer(name);
+        if (il >= 0 && tensor->type == GGML_TYPE_I32) {
+            if (tensor->src[0]) {
+                ctx->moe_pending_n_experts[il] = (int32_t) tensor->src[0]->ne[0];
+            }
+            ctx->moe_pending_n_tokens[il] = (int32_t) tensor->ne[1];
+            const size_t size = ggml_nbytes(tensor);
+            std::vector<int32_t> ids((size_t) ggml_nelements(tensor));
+            if (read_tensor(tensor, ids.data(), size)) {
+                ctx->moe_pending_ids[il] = std::move(ids);
+            }
+        }
+    }
+
+    if (moe_weights) {
+        const int32_t il = parse_layer(name);
+        if (il >= 0) {
+            const size_t size = ggml_nbytes(tensor);
+            std::vector<float> weights((size_t) ggml_nelements(tensor));
+            if (read_tensor(tensor, weights.data(), size)) {
+                ctx->moe_pending_weights[il] = std::move(weights);
+            }
+        }
+    }
+
+    if (moe_down) {
+        const int32_t il = parse_layer(name);
+        if (il >= 0 &&
+            ctx->moe_pending_ids.find(il) != ctx->moe_pending_ids.end()) {
+            const auto weights_it = ctx->moe_pending_weights.find(il);
+            const auto & ids = ctx->moe_pending_ids[il];
+            const int32_t n_tokens = ctx->moe_pending_n_tokens.count(il)
+                ? ctx->moe_pending_n_tokens[il]
+                : 0;
+            const int32_t n_used = n_tokens > 0 ? (int32_t) (ids.size() / (size_t) n_tokens) : 0;
+            const int32_t n_experts = ctx->moe_pending_n_experts.count(il)
+                ? ctx->moe_pending_n_experts[il]
+                : 0;
+
+            if (weights_it != ctx->moe_pending_weights.end() &&
+                ids.size() == weights_it->second.size() &&
+                n_used > 0 && n_experts > 0) {
+                const auto & weights = weights_it->second;
+                for (int32_t expert = 0; expert < n_experts; ++expert) {
+                    llama_measure_moe_stats & entry = ctx->moe_measurement[{il, expert}];
+                    entry.il = il;
+                    entry.expert = expert;
+                    entry.total_selections += (uint64_t) n_used * (uint64_t) n_tokens;
+                }
+
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    const int32_t expert = ids[i];
+                    if (expert < 0 || expert >= n_experts) {
+                        continue;
+                    }
+                    llama_measure_moe_stats & entry = ctx->moe_measurement[{il, expert}];
+                    entry.il = il;
+                    entry.expert = expert;
+                    entry.selections++;
+                    entry.total_contribution += weights[i];
+                }
+            }
+            ctx->moe_pending_ids.erase(il);
+            ctx->moe_pending_weights.erase(il);
+            ctx->moe_pending_n_experts.erase(il);
+            ctx->moe_pending_n_tokens.erase(il);
+        }
+    }
+
+    return result;
+}
+
 llm_graph_cb llama_context::graph_get_cb() const {
     return [&](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
         if (il >= 0) {
@@ -4502,6 +4740,7 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.measure                    =*/ false,
         /*.dna                         =*/ false,
         /*.dna_pred                    =*/ nullptr,
         /*.sampler                     =*/ nullptr,

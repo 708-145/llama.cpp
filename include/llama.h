@@ -418,6 +418,7 @@ extern "C" {
         bool kv_unified;  // use a unified buffer across the input sequences when computing the attention
                           // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
+        bool measure;     // count processed weights and MoE routing
         bool dna;         // enable Dynamic Neuron Activation (DNA) for dense and MoE FFNs on CPU
         const char * dna_pred; // DNA neuron-activity predictor: nullptr/"" = IQ4_XS (default), otherwise a ggml type name (e.g. "iq4_xs", "q8_0") selecting that quant as predictor; implies dna when set via CLI --dnapred
 
@@ -563,6 +564,30 @@ extern "C" {
     // the underlying llama_dna_stats struct is an internal detail of llama-cpp;
     // this accessor exists for internal use (server slot timing logs).
     LLAMA_API const void * llama_get_dna(const struct llama_context * ctx);
+
+    struct llama_measure_stats {
+        uint64_t mlp_up;
+        uint64_t mlp_gate;
+        uint64_t mlp_down;
+        uint64_t attention;
+    };
+
+    struct llama_measure_moe_stats {
+        int32_t il;
+        int32_t expert;
+        uint64_t selections;
+        uint64_t total_selections;
+        double usage;
+        double avg_contribution;
+        double total_contribution;
+    };
+
+    LLAMA_API struct llama_measure_stats llama_measure_get_stats(const struct llama_context * ctx);
+    LLAMA_API void llama_measure_reset_response(struct llama_context * ctx);
+    LLAMA_API void llama_measure_reset_run(struct llama_context * ctx);
+    LLAMA_API size_t llama_measure_get_moe_count(const struct llama_context * ctx);
+    LLAMA_API struct llama_measure_moe_stats llama_measure_get_moe(
+            const struct llama_context * ctx, size_t index);
 
     DEPRECATED(LLAMA_API struct llama_context * llama_new_context_with_model(
                      struct llama_model * model,

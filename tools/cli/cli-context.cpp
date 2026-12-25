@@ -377,6 +377,12 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
             timings.prompt_per_second    = t.value("prompt_per_second",    0.0);
             timings.predicted_per_second = t.value("predicted_per_second", 0.0);
         }
+        if (chunk.contains("processed_weights") && chunk.at("processed_weights").is_object()) {
+            content_out.processed_weights = chunk.at("processed_weights").dump();
+        }
+        if (chunk.contains("moe_expert_usage") && chunk.at("moe_expert_usage").is_array()) {
+            content_out.moe_expert_usage = chunk.at("moe_expert_usage").dump();
+        }
         if (!chunk.contains("choices") || !chunk.at("choices").is_array() || chunk.at("choices").empty()) {
             return;
         }
@@ -412,6 +418,7 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
 
 int cli_context::run() {
     add_system_prompt();
+    json run_moe_usage = json::array();
 
     std::string modalities = "text";
     if (has_vision) {
@@ -627,6 +634,29 @@ int cli_context::run() {
         cli_timings timings;
         generated_content content;
         generate_completion(content, timings);
+        const json weights = json::parse_no_throw(content.processed_weights);
+        if (weights.is_object()) {
+            auto format_count = [](uint64_t count) {
+                if (count >= 1000000000000ULL) {
+                    return string_format("%.2fT", (double) count / 1000000000000.0);
+                }
+                if (count >= 1000000000ULL) {
+                    return string_format("%.2fG", (double) count / 1000000000.0);
+                }
+                return std::to_string(count);
+            };
+            ui::show_info(string_format(
+                "\nprocessed weights:\n  MLP up:     %s\n  MLP gate:   %s\n  MLP down:   %s\n  Attention:  %s\n",
+                format_count(weights.value("mlp_up", (uint64_t) 0)).c_str(),
+                format_count(weights.value("mlp_gate", (uint64_t) 0)).c_str(),
+                format_count(weights.value("mlp_down", (uint64_t) 0)).c_str(),
+                format_count(weights.value("attention", (uint64_t) 0)).c_str()
+            ));
+        }
+        const json moe_usage = json::parse_no_throw(content.moe_expert_usage);
+        if (moe_usage.is_array() && !moe_usage.empty()) {
+            run_moe_usage = moe_usage;
+        }
 
         json assistant_msg = {
             {"role",    "assistant"},
@@ -663,6 +693,21 @@ int cli_context::run() {
         if (params.single_turn) {
             break;
         }
+    }
+
+    if (!run_moe_usage.empty()) {
+        std::string report = "\nMoE expert usage:\n";
+        for (const auto & expert : run_moe_usage) {
+            report += string_format(
+                "  layer %2d expert %2d: selections=%llu usage=%.2f%% avg_contribution=%.6f\n",
+                expert.value("layer", -1),
+                expert.value("expert", -1),
+                (unsigned long long) expert.value("selections", (uint64_t) 0),
+                100.0 * expert.value("usage", 0.0),
+                expert.value("avg_contribution", 0.0)
+            );
+        }
+        ui::show_info(report);
     }
 
     ui::show_message("\n\nExiting...");

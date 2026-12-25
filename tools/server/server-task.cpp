@@ -12,6 +12,30 @@
 
 #include <sstream>
 
+static json measure_processed_weights_to_json(const llama_measure_stats & stats) {
+    return json {
+        {"mlp_up", stats.mlp_up},
+        {"mlp_gate", stats.mlp_gate},
+        {"mlp_down", stats.mlp_down},
+        {"attention", stats.attention},
+    };
+}
+
+static json measure_moe_usage_to_json(const std::vector<llama_measure_moe_stats> & stats) {
+    json result = json::array();
+    for (const llama_measure_moe_stats & expert : stats) {
+        result.push_back(json {
+            {"layer", expert.il},
+            {"expert", expert.expert},
+            {"selections", expert.selections},
+            {"usage", expert.usage},
+            {"avg_contribution", expert.avg_contribution},
+            {"total_contribution", expert.total_contribution},
+        });
+    }
+    return result;
+}
+
 //
 // task_params
 //
@@ -351,6 +375,10 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
     if (!stream && !probs_output.empty()) {
         res["completion_probabilities"] = completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs);
     }
+    if (measure) {
+        res["processed_weights"] = measure_processed_weights_to_json(measure_stats);
+        res["moe_expert_usage"] = measure_moe_usage_to_json(measure_moe);
+    }
     return response_fields.empty() ? res : json_get_nested_values(response_fields, res);
 }
 
@@ -399,6 +427,10 @@ json server_task_result_cmpl_final::to_json_oaicompat() {
     if (stats.is_set()) {
         res["timings"] = stats.to_json();
     }
+    if (measure) {
+        res["processed_weights"] = measure_processed_weights_to_json(measure_stats);
+        res["moe_expert_usage"] = measure_moe_usage_to_json(measure_moe);
+    }
 
     return res;
 }
@@ -446,6 +478,10 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
     }
     if (stats.is_set()) {
         res["timings"] = stats.to_json();
+    }
+    if (measure) {
+        res["processed_weights"] = measure_processed_weights_to_json(measure_stats);
+        res["moe_expert_usage"] = measure_moe_usage_to_json(measure_moe);
     }
 
     return res;
@@ -503,6 +539,11 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
             {"object",             "chat.completion.chunk"},
             {"usage",              usage_json_oaicompat()},
         });
+    }
+
+    if (measure && !deltas.empty()) {
+        deltas.back()["processed_weights"] = measure_processed_weights_to_json(measure_stats);
+        deltas.back()["moe_expert_usage"] = measure_moe_usage_to_json(measure_moe);
     }
 
     if (stats.is_set()) {
@@ -584,6 +625,11 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
             {"input_tokens_details", json { {"cached_tokens", n_prompt_tokens_cache} }},
         }},
     };
+
+    if (measure) {
+        res["processed_weights"] = measure_processed_weights_to_json(measure_stats);
+        res["moe_expert_usage"] = measure_moe_usage_to_json(measure_moe);
+    }
 
     return res;
 }
@@ -711,6 +757,11 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
 
     if (stats.is_set()) {
         server_sent_events.back().at("data")["timings"] = stats.to_json();
+    }
+    if (measure) {
+        json & response = server_sent_events.back().at("data").at("response");
+        response["processed_weights"] = measure_processed_weights_to_json(measure_stats);
+        response["moe_expert_usage"] = measure_moe_usage_to_json(measure_moe);
     }
 
     return server_sent_events;

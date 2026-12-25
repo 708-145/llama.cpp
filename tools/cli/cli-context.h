@@ -55,6 +55,8 @@ private:
     struct generated_content {
         std::string reasoning;
         std::string content;
+        std::string processed_weights;
+        std::string moe_expert_usage;
     };
     bool generate_completion(generated_content & content_out, cli_timings & timings);
     void fetch_server_props();

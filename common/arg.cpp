@@ -2432,6 +2432,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_DNA"));
     add_opt(common_arg(
+        {"--measure"},
+        "count processed MLP/attention weights and report MoE expert usage",
+        [](common_params & params) {
+            params.measure = true;
+        }
+    ));
+    add_opt(common_arg(
         {"--dnapred"}, "PRED",
         string_format("DNA neuron-activity predictor: any ggml type name (default iq4_xs) whose CPU vec_dot kernel is reused to route neurons; implies --dna"),
         [](common_params & params, const std::string & value) {
