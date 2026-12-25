@@ -2736,16 +2736,25 @@ private:
                 res->measure_moe.push_back(llama_measure_get_moe(ctx_tgt, i));
             }
 
+            const auto format_count = [](uint64_t count) {
+                if (count >= 1000000000000ULL) {
+                    return string_format("%.2fT", (double) count / 1000000000000.0);
+                }
+                if (count >= 1000000000ULL) {
+                    return string_format("%.2fG", (double) count / 1000000000.0);
+                }
+                return std::to_string(count);
+            };
             SRV_INF("processed weights for task %d:\n"
-                    "  MLP up:     %" PRIu64 "\n"
-                    "  MLP gate:   %" PRIu64 "\n"
-                    "  MLP down:   %" PRIu64 "\n"
-                    "  Attention:  %" PRIu64 "\n",
+                    "  MLP up:     %s\n"
+                    "  MLP gate:   %s\n"
+                    "  MLP down:   %s\n"
+                    "  Attention:  %s\n",
                     slot.task->id,
-                    res->measure_stats.mlp_up,
-                    res->measure_stats.mlp_gate,
-                    res->measure_stats.mlp_down,
-                    res->measure_stats.attention);
+                    format_count(res->measure_stats.mlp_up).c_str(),
+                    format_count(res->measure_stats.mlp_gate).c_str(),
+                    format_count(res->measure_stats.mlp_down).c_str(),
+                    format_count(res->measure_stats.attention).c_str());
 
             bool printed_moe_header = false;
             for (const llama_measure_moe_stats & expert : res->measure_moe) {

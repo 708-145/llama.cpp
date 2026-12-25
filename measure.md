@@ -32,8 +32,9 @@ llama-bench -m model.gguf -p 128 -n 0 -r 1 --measure
 `llama-cli` prints processed-weight counts after each completed response. On
 exit it prints the accumulated MoE expert report if the model uses MoE. The
 server logs the processed-weight counts and cumulative MoE expert usage at
-response completion, and includes the same measurement metadata in the
-response; streamed responses put metadata on the terminal chunk.
+response completion, using the same `G`/`T` abbreviations as `llama-cli`, and
+includes the same measurement metadata in the response; streamed responses put
+metadata on the terminal chunk.
 `llama-bench` prints counts and used expert statistics to stderr after each
 benchmark repetition, leaving its selected stdout output format unchanged. Its
 warmup run is excluded, and large counts use the same `G`/`T` abbreviations as
