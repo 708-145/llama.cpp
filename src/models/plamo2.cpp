@@ -15,6 +15,9 @@ void llama_model_plamo2::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH,   hparams.n_embd_head_k_full, false);
     ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH, hparams.n_embd_head_v_full, false);
 
+    hparams.n_rot_full = hparams.n_embd_head_k_full;
+    ml.get_key(LLM_KV_ROPE_DIMENSION_COUNT, hparams.n_rot_full, false);
+
     for (uint32_t i = 0; i < hparams.n_layer(); ++i) {
         hparams.is_recr_impl[i] = hparams.n_head_kv(i) == 0;
     }
@@ -162,9 +165,9 @@ llama_model_plamo2::graph::graph(const llm_graph_params & params) :
 
         // feed-forward network
         cur = build_ffn(cur,
-                model.layers[il].ffn_up, NULL, NULL,
-                NULL, NULL, NULL,
-                model.layers[il].ffn_down, NULL, NULL,
+                model.layers[il].ffn_up, NULL,
+                NULL, NULL,
+                model.layers[il].ffn_down, NULL,
                 NULL, LLM_FFN_SWIGLU, LLM_FFN_SEQ, il);
         cb(cur, "ffn_out", il);
 
@@ -189,7 +192,7 @@ llama_model_plamo2::graph::graph(const llm_graph_params & params) :
     res->t_embd = cur;
 
     // lm_head
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    cur = build_lora_mm(model.output, cur);
     cb(cur, "result_output", -1);
 
     // Explicitly mark as output tensor to ensure proper backend assignment
@@ -241,7 +244,7 @@ ggml_tensor * llama_model_plamo2::graph::build_plamo2_attn_layer(llm_graph_input
         Kcur = build_rope(Kcur, inp_pos, il);
 
         cur = build_attn(inp,
-            model.layers[il].wo, NULL, model.layers[il].wo_s,
+            model.layers[il].wo, NULL,
             Qcur, Kcur, Vcur, NULL, NULL, NULL, 1.0f / sqrtf(float(n_embd_head_v)), il);
     }
 
