@@ -112,9 +112,7 @@ public:
         const ggml_tensor * gate_s, const ggml_tensor * up_s, const ggml_tensor * down_s,
         enum llama_dna_act act);
 
-    // state for the MoE experts of layer il. The per-expert dna_layers live in
-    // `layers` under synthetic keys (the expert's down_exps row pointer range);
-    // the returned holder only carries the expert count for the graph.
+    // state for one MoE expert of layer il.
     llama_dna_layer * get_moe_expert(int il, int expert,
         const ggml_tensor * gate_up_exps, const ggml_tensor * gate_exps, const ggml_tensor * up_exps,
         const ggml_tensor * down_exps, enum llama_dna_act act);
@@ -174,9 +172,9 @@ private:
 
     friend void llama_dna_init_layer_traits(llama_dna *, llama_dna_layer &);
 
-    // keyed by the gate tensor (dense/shared) or by the MoE holder key
-    // (down_exps data pointer range for experts), nullptr entries are rejected layers
+    // keyed by the gate tensor (dense/shared), nullptr entries are rejected layers
     std::map<const ggml_tensor *, std::unique_ptr<llama_dna_layer>> layers;
+    std::map<const ggml_tensor *, std::map<int, std::unique_ptr<llama_dna_layer>>> moe_expert_layers;
     std::map<const ggml_tensor *, std::unique_ptr<llama_dna_moe_layer>> moe_layers;
 
     uint32_t epoch = 1;

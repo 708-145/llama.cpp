@@ -163,9 +163,11 @@ after collecting each final response.
 
 - Measurement currently requires one server parallel slot and no speculative
   decoding.
-- DNA does not currently support MoE. `--measure` can report MoE routing
-  independently, but `--dna --measure` on an MoE model is not a supported
-  combination.
+- `--dna --measure` supports the routed top-k MoE DNA path when the model
+  satisfies the MoE restrictions in [DNA.md](./DNA.md). During calibration,
+  MoE uses the dense path and counts those dense expert weights; once all
+  experts in a layer are calibrated, prediction counts only active expert
+  weights.
 - These values count processed weight elements, not physical memory traffic.
   Quantized block padding, cache behavior, and bandwidth are not measured.
 
@@ -199,4 +201,25 @@ token; 8 threads; context 512; batch and ubatch 128; `--measure` enabled and
 DNA disabled. The run exited successfully and reported nonzero expert
 selections, including layer 23, expert 4 with 3 selections, 12.50% usage, and
 0.049719 average contribution. This validates the generic MoE measurement path;
-it does not imply DNA MoE support.
+it is independent of DNA.
+
+### MoE DNA with measurement
+
+Also ran the Granite model with `LLAMA_DNA_CALIB=1`, prompt `OK`, 128 generated
+tokens (`--ignore-eos --seed 1`), 8 threads, context 512, batch 128, and ubatch
+32, adding `--dna --measure`. It exited successfully. At the end, 752 of the
+768 layer/expert states had reached prediction; 5 were still collecting stats
+and 11 were in the bias phase. Verbose stats showed 366 expert states actually
+received predicted tokens during this run. The per-response processed-weight
+totals, compared with a dense run using the same settings, were:
+
+| Mode | MLP up | MLP gate | MLP down | Attention |
+|---|---:|---:|---:|---:|
+| Dense + measure | 17.33G | 17.47G | 17.33G | 13.14G |
+| DNA + measure | 15.95G | 16.09G | 15.95G | 13.14G |
+
+The roughly 8% lower MLP totals with unchanged attention confirm that the
+measurement counters include active routed-expert work in layers already
+predicting, while other layers remain on the dense fallback until every expert
+in that layer is calibrated. This one-token-per-phase run is only a wiring
+smoke test, not an accuracy or performance benchmark.

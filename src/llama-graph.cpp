@@ -2480,16 +2480,25 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
     ggml_build_forward_expand(gf, cur);
 
-    // DNA for MoE experts (dense experts only; see DNA.md "MoE"):
-    // gate is PAR (gate_up_exps split or separate gate_exps/up_exps), no biases/scales,
-    // no MoE cache, no weight_before_ffn, no act_scales, CPU-readable weights.
+    // DNA for routed MoE experts; unsupported graph features use the dense path.
     const bool dna_lineal = type_op == LLM_FFN_SILU || type_op == LLM_FFN_GELU ||
-                            type_op == LLM_FFN_GELU_ERF || type_op == LLM_FFN_RELU;
+                            type_op == LLM_FFN_RELU;
+    const bool dna_amax_arch = arch == LLM_ARCH_MISTRAL4 || arch == LLM_ARCH_MELLUM ||
+                               arch == LLM_ARCH_FLINT || arch == LLM_ARCH_LAGUNA;
+    const std::array<ggml_tensor *, 4> dna_expert_weights = {
+        up_exps, gate_exps, down_exps, gate_up_exps,
+    };
+    const bool dna_rotated_experts = std::any_of(
+        dna_expert_weights.begin(), dna_expert_weights.end(),
+        [&](ggml_tensor * w) { return w != nullptr && hdmd != nullptr && hdmd->rot.count(w) > 0; });
     llama_dna_moe_layer * dna_moe = nullptr;
     if (dna && !cparams.warmup && il >= 0 && dna_lineal && !weight_before_ffn &&
         !gate_up_exps_b && !gate_exps_b && !up_exps_b && !down_exps_b &&
         !up_exps_s && !gate_exps_s && !down_exps_s &&
-        (gate_up_exps || gate_exps) && down_exps && cur->ne[2] == 1 && cur->ne[3] == 1) {
+        (gate_up_exps || (gate_exps && up_exps)) && down_exps &&
+        !post_exp_norm && !moe_cache && loras->empty() && !dna_rotated_experts && !dna_amax_arch &&
+        (il >= (int) hparams.swiglu_clamp_exp.size() || hparams.swiglu_clamp_exp[il] <= 1e-6f) &&
+        cur->ne[2] == 1 && cur->ne[3] == 1) {
         enum llama_dna_act act = LLAMA_DNA_ACT_SILU;
         if (type_op == LLM_FFN_GELU) {
             act = LLAMA_DNA_ACT_GELU;
@@ -2513,7 +2522,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // DNA calibration: when the MoE is not yet in PREDICT, the dense MoE path runs
     // and op_expert_observe records the gate/up for the routed experts.
     // In PREDICT the dense MoE path is replaced below; the observer is not added.
-    const bool dna_moe_calib = dna_moe && !llama_dna::moe_is_predict(dna_moe);
+    const bool dna_moe_predict = dna_moe && llama_dna::moe_is_predict(dna_moe);
+    const bool dna_moe_calib = dna_moe && !dna_moe_predict;
     ggml_tensor * dna_moe_x = nullptr;
     if (dna_moe_calib) {
         dna_moe_x = ggml_reshape_2d(ctx0, cur, n_embd, n_tokens);
@@ -2701,7 +2711,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     };
 
     ggml_tensor * experts = nullptr;
-    if (dna_moe && llama_dna::moe_is_predict(dna_moe)) {
+    if (dna_moe_predict) {
         // DNA predict path for MoE: per-expert route + weighted down.
         // experts = weighted sum over slots of D[e] @ delta[:,s] + c0[e]
         const int64_t n_ff_exp = gate_up_exps ? gate_up_exps->ne[1] / 2 : gate_exps->ne[1];
@@ -2710,9 +2720,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cb(cur, "dna_x_f32", il);
         }
         ggml_tensor * x2d = ggml_reshape_2d(ctx0, cur, n_embd, n_tokens);
-        ggml_tensor * args_route[3] = { x2d, gate_up_exps ? gate_up_exps : gate_exps, selected_experts };
+        ggml_tensor * route_gate = gate_up_exps ? gate_up_exps : gate_exps;
+        ggml_tensor * route_up = gate_up_exps ? gate_up_exps : up_exps;
+        ggml_tensor * args_route[4] = { x2d, route_gate, route_up, selected_experts };
         ggml_tensor * delta = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_ff_exp, n_expert_used, n_tokens, 1,
-                args_route, 3,
+                args_route, 4,
                 llama_dna::op_expert_route, GGML_N_TASKS_MAX, dna_moe);
         cb(delta, "dna_expert_delta", il);
         ggml_tensor * w2d = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
@@ -2750,12 +2762,19 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(experts, "ffn_moe_post_exp_norm", il);
     }
 
-    if (!(dna_moe && llama_dna::moe_is_predict(dna_moe)) && !weight_before_ffn) {
+    if (!dna_moe_predict && !weight_before_ffn) {
         experts = ggml_mul(ctx0, experts, weights);
         cb(experts, "ffn_moe_weighted", il);
     }
 
     ggml_build_forward_expand(gf, experts);
+
+    // The DNA down op already returns the router-weighted sum with c0 folded in.
+    // It has no expert-slot dimension, so do not run the ordinary slot-view/add path.
+    if (dna_moe_predict) {
+        cb(experts, "ffn_moe_out", il);
+        return experts;
+    }
 
     ggml_tensor * cur_experts[LLAMA_MAX_EXPERTS] = { nullptr };
 

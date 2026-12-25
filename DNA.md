@@ -128,28 +128,35 @@ Dense FFNs now accept any *linear* gate activation with a parallel gate:
 carried in `llama_dna_layer::act` and used identically in `op_observe` (bias
 phase `h = act(g)·u`) and `op_route` (`delta = act(g)·u - mu`).
 
-MoE support covers the standard top-k MoE path in `build_moe_ffn`:
+MoE support covers the standard top-k MoE path in `build_moe_ffn` when the
+routed expert weights are CPU-readable and the graph does not use one of the
+unsupported features listed below:
 
 - Shared expert (if present): a normal `build_ffn` with a linear activation, so
   the dense GELU/SiLU hook above already covers it.
 - Routed experts: one `llama_dna_layer` per expert, created in
   `llama_dna::get_moe_expert` from the `gate_up_exps` ([n_embd, 2·n_ff, n_expert]
   PAR split) or separate `gate_exps`/`up_exps` tensors plus `down_exps`.
-  Each expert packs its own gate rows (4.25 bpw @ iq4_xs) and has its own
-  `med_est`/`band`/`mu`/`c0`/IQ3_CXS2 down blocks and scales.
+  State is keyed by both the `down_exps` tensor and expert index; every expert
+  has its own predictor, calibration statistics, `med_est`/`band`/`mu`/`c0`,
+  and IQ3_CXS2 down blocks and scales.
 - Calibration: the dense MoE path runs in STATS/BIAS phases and
   `op_expert_observe` (x, gate out, up out, selected_experts) records
-  per-expert gate/up for the routed tokens.
+  only the routed tokens for each expert. A layer keeps using the dense MoE
+  path until all its experts have completed calibration; an expert that is
+  already calibrated is no longer observed while the other experts finish.
 - Prediction: `op_expert_route` computes per-expert deltas
   `[n_ff, n_expert_used, n_tokens]` for the selected experts, and
   `op_expert_down` returns `y = sum_s w[s]·(D[e_s] @ delta[:,s] + c0[e_s])`.
   The router weights `w` are the already-normalized `weights` from `build_moe_ffn`
-  (norm_w / w_scale already applied), so the outer `weights` multiply is skipped
-  on this path.
+  (norm_w / w_scale already applied), so the outer `weights` multiply and
+  ordinary expert-slot aggregation are skipped on this path.
+- Supported MoE activations are SILU, GELU (tanh approximation), and RELU.
 - Rejected (still dense): expert biases/scales, `weight_before_ffn` (LLAMA4),
-  MoE-cache paths, `post_exp_norm`, `act_scales`, LoRA, swiglu_clamp, and
-  non-linear activations (SWIGLU_OAI_MOE, SITU, GEGLU, REGLU, RELU_SQR without
-  gate, etc.).
+  MoE-cache paths, `post_exp_norm`, `act_scales`, LoRA, rotated experts,
+  swiglu_clamp, architectures with amax expert scaling, and activations not
+  supported by the MoE graph path (including GELU_ERF, SWIGLU_OAI_MOE, SITU,
+  GEGLU, REGLU, and RELU_SQR without gate).
 
 ### Hyperparameters (current)
 
@@ -393,7 +400,7 @@ DNA: layer  3: 12345 tokens predicted, active = 12.5%, per token: observe 0.001 
 
 DNA only takes effect on layers that pass all of these checks (enforced in `llm_graph_context::build_ffn` and `llama_dna_layer::get_layer`):
 
-- Dense FFN with a linear gate activation (`type_gate == LLM_FFN_PAR` and `type_op` ∈ {SILU, GELU, GELU_ERF, RELU}) — see "Non-SwiGLU and MoE" above. MoE experts use the same activations via `build_moe_ffn`.
+- Dense FFN with a linear gate activation (`type_gate == LLM_FFN_PAR` and `type_op` ∈ {SILU, GELU, GELU_ERF, RELU}); routed MoE supports SILU/GELU/RELU on the standard top-k path — see "Non-SwiGLU and MoE" above.
 - Weights in plain host memory (buffer name `"CPU"` or `"CPU_Mapped"`; repacked extra buffers rejected)
 - Weight type F32 or convertible via `ggml_get_type_traits(type)->to_float`
 - Affine terms **supported** (Restrictions 3, 4 lifted): `up_b`/`gate_b`/`down_b` and `up_s`/`gate_s`/`down_s` are copied into the layer at `get_layer` time and reproduced in dense order — `(W·x + b)·s` for gate/up in `op_route`, `(W_down·h + down_b)·down_s` for the down projection (folded into `c0` and the IQ3_CXS2 down blocks). Each must be a readable host tensor with the right shape (`gate_b`/`up_b` `{n_ff}`, `down_b` `{n_embd}`, `*_s` `{1}`); otherwise the layer is rejected.
@@ -511,7 +518,7 @@ The following restrictions are currently enforced. Each has a corresponding TODO
 |---|-------------|------|
 | 0 ✅ | **Silent DNA skip** — DNA previously skipped layers without any visible message when requirements weren't met (log level was WARN/INFO, suppressed by the CLI's default ERROR verbosity). | ✅ Fixed: skip reasons now logged at `LLAMA_LOG_ERROR` level in `llama-dna.cpp`, `llama-graph.cpp`, and `llama-context.cpp`, so they appear even at default CLI verbosity. |
 | 1 ✅ | **CPU backend only** — DNA ops (`op_route`, `op_down`) have no GPU/HIP/SYCL backend implementations. | This is fine and accepted |
-| 2 ✅ | ~~**Dense SwiGLU FFNs only** — MoE / shared-expert / other activation variants are skipped~~ | ✅ Fixed: dense FFNs accept SILU/GELU/GELU_ERF/RELU (tanh-approx GELU matches `ggml_vec_gelu_f32`); MoE experts get per-expert dna_layers via `get_moe_expert`/`get_moe_layer` (PAR gate_up split) with `op_expert_route`/`op_expert_down`/`op_expert_observe`. Shared-expert FFNs are covered by the dense hook. Still rejected: expert biases/scales, `weight_before_ffn`, MoE-cache, `post_exp_norm`, non-linear activations (SWIGLU_OAI_MOE/SITU/GEGLU/REGLU). |
+| 2 ✅ | ~~**Dense SwiGLU FFNs only** — MoE / shared-expert / other activation variants are skipped~~ | ✅ Fixed: dense FFNs accept SILU/GELU/GELU_ERF/RELU; routed MoE supports SILU/GELU/RELU with independent expert state and routed-token calibration. Shared-expert FFNs use the dense hook. MoE still rejects expert biases/scales, `weight_before_ffn`, MoE-cache, `post_exp_norm`, LoRA/rotated experts, amax scaling, `swiglu_clamp`, and graph activations not implemented in the MoE path (including GELU_ERF). |
 | 3 ✅ | ~~**No biases** — `up_b`, `gate_b`, `down_b` must all be null.~~ | ✅ Fixed: biases are copied at `get_layer` time (`llama_dna_read_dense`, shape-checked `n_ff`/`n_embd`) and applied in dense order in `op_route` (`(W·x + b)·s`) and in `llama_dna_finalize_bias` (`c0 = down_s·(W_down@mu + down_b)`, down weights are pre-scaled by `down_s` before IQ3_CXS2 quantization). |
 | 4 ✅ | ~~**No per-tensor scales** — `up_s`, `gate_s`, `down_s` must all be null; scaled low-precision types (NVFP4/F8_E4M3) rejected.~~ | ✅ Fixed: scalar scales `{1}` are read by `llama_dna_read_scale` and applied in the same spots as the biases (see row 3). NVFP4/F8_E4M3 weights already have `to_float` + CPU `vec_dot`, so they pass once the post-matmul multiply is reproduced. |
 | 5 ✅ | **No LoRA** — `has_lora(up/gate/down)` must be false. | This is fine and accepted |
@@ -689,5 +696,18 @@ The DNA log reported prediction on all 35 layers, with 20 predicted tokens and
 an average active fraction of 65.0% (minimum 39.2%, maximum 75.7%). The lower
 MLP counts, with unchanged attention counts, are consistent with DNA skipping
 inactive MLP neurons. This is a short instrumentation smoke test, not a
-performance benchmark or an accuracy evaluation. It covers dense DNA only;
-DNA does not currently support MoE.
+performance benchmark or an accuracy evaluation.
+
+### MoE routed-expert smoke test (Granite 3.1 1B-A400M)
+
+On Ook, ran `granite-3.1-1b-a400m-instruct-IQ4_XS.gguf` with prompt `OK`,
+`-n 128 --ignore-eos --seed 1 --single-turn -t 8 -c 512 -b 128 -ub 32
+--fit off --load-mode mmap --dna`, and `LLAMA_DNA_CALIB=1`. The model file was
+copied to Ook's local ext4 filesystem because the removable drive does not
+support mmap. The run exited successfully; at the end, 752 of 768 expert
+states had reached prediction, 5 were still collecting stats, and 11 were in
+the bias phase. Layers with any uncalibrated expert continued using the dense
+MoE path. This confirms the generic routed-MoE path executes; one calibration
+token per phase is only a fast wiring smoke test, not a quality or performance
+evaluation. `--measure` was also exercised with the same setup; its results
+are recorded in [measure.md](./measure.md).

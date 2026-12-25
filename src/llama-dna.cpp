@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -72,9 +73,10 @@ struct llama_dna_layer {
     llama_dna_phase phase = LLAMA_DNA_PHASE_STATS;
 
     uint32_t n_tok      = 0; // tokens seen in the current phase, synced by llama_dna::update()
-    uint32_t n_tok_next = 0; // running total written by op_observe, applied by llama_dna::update()
+    std::atomic<uint32_t> n_tok_next{0}; // routed-token total written by observers, applied by llama_dna::update()
     uint32_t n_slot     = 0; // tokens already consumed by op_* (reservoir indices)
     uint32_t n_read     = 0; // last synced n_tok (for n_slot)
+    std::mutex observe_mutex;
 
     // packed gate estimator (quant predictor, --dnapred <type>): re-quantized gate rows
     // in pred_type layout, plus the native CPU vec_dot / from_float for pred_type
@@ -423,8 +425,15 @@ static void llama_dna_finalize_stats(llama_dna_layer & L) {
         }
     }
 
-    LLAMA_LOG_ERROR("%s: layer %3d: stats over %u tokens: |med|/sd = %.2f, sd = %.3f, sd_est = %.3f, mean |g~| = %.3f, corr(g, g~) = %.3f\n",
-            __func__, L.il, L.n_tok, sum_bias / std::max(1, n_corr), sum_sd / L.n_ff, sum_sd_est / L.n_ff, L.m_est, sum_corr / std::max(1, n_corr));
+    if (L.is_moe) {
+        LLAMA_LOG_ERROR("%s: layer %3d expert %d: stats over %u tokens: |med|/sd = %.2f, sd = %.3f, sd_est = %.3f, mean |g~| = %.3f, corr(g, g~) = %.3f\n",
+                __func__, L.il, L.expert, L.n_tok, sum_bias / std::max(1, n_corr),
+                sum_sd / L.n_ff, sum_sd_est / L.n_ff, L.m_est, sum_corr / std::max(1, n_corr));
+    } else {
+        LLAMA_LOG_ERROR("%s: layer %3d: stats over %u tokens: |med|/sd = %.2f, sd = %.3f, sd_est = %.3f, mean |g~| = %.3f, corr(g, g~) = %.3f\n",
+                __func__, L.il, L.n_tok, sum_bias / std::max(1, n_corr), sum_sd / L.n_ff,
+                sum_sd_est / L.n_ff, L.m_est, sum_corr / std::max(1, n_corr));
+    }
 
     std::vector<float>().swap(L.res_est);
     std::vector<double>().swap(L.sum_g);
@@ -524,10 +533,17 @@ static void llama_dna_finalize_bias(llama_dna_layer & L) {
 
     const size_t down_bytes =
         L.down_blocks.size() * sizeof(dna_iq3_cxs2_block) + L.down_scales.size();
-    LLAMA_LOG_ERROR("%s: layer %3d: bias over %u tokens: active = %.1f%%, energy(active) = %.1f%%, energy(bias) = %.1f%%, band scale = %.3f, down IQ3_CXS2 = %.1f MiB (%.3f bpw)\n",
-            __func__, L.il, L.n_tok, 100.0*act_frac, 100.0*sum_h2_act / std::max(sum_h2, 1e-30), 100.0*sum_h2_mu / std::max(sum_h2, 1e-30),
-            band_scale, down_bytes / (1024.0*1024.0),
-            8.0 * down_bytes / ((double) L.n_ff * L.n_embd));
+    if (L.is_moe) {
+        LLAMA_LOG_ERROR("%s: layer %3d expert %d: bias over %u tokens: active = %.1f%%, energy(active) = %.1f%%, energy(bias) = %.1f%%, band scale = %.3f, down IQ3_CXS2 = %.1f MiB (%.3f bpw)\n",
+                __func__, L.il, L.expert, L.n_tok, 100.0*act_frac,
+                100.0*sum_h2_act / std::max(sum_h2, 1e-30), 100.0*sum_h2_mu / std::max(sum_h2, 1e-30),
+                band_scale, down_bytes / (1024.0*1024.0), 8.0 * down_bytes / ((double) L.n_ff * L.n_embd));
+    } else {
+        LLAMA_LOG_ERROR("%s: layer %3d: bias over %u tokens: active = %.1f%%, energy(active) = %.1f%%, energy(bias) = %.1f%%, band scale = %.3f, down IQ3_CXS2 = %.1f MiB (%.3f bpw)\n",
+                __func__, L.il, L.n_tok, 100.0*act_frac,
+                100.0*sum_h2_act / std::max(sum_h2, 1e-30), 100.0*sum_h2_mu / std::max(sum_h2, 1e-30),
+                band_scale, down_bytes / (1024.0*1024.0), 8.0 * down_bytes / ((double) L.n_ff * L.n_embd));
+    }
 
     std::vector<float>().swap(L.res);
     std::vector<double>().swap(L.mu_sum);
@@ -839,9 +855,9 @@ llama_dna_layer * llama_dna::get_shared_layer(int il,
 uint32_t llama_dna::update() {
     // Epoch must change whenever any layer's phase changes: the reused graph bakes in
     // op_observe's STATS vs BIAS branch and the dense-vs-route topology.
-    for (auto & [gate, L] : layers) {
+    auto update_layer = [&](llama_dna_layer * L) {
         if (!L) {
-            continue;
+            return;
         }
         // Layers finalize independently (option 1, 2026-11-17): each layer's
         // n_tok counts its own routed tokens, and the stats/bias phases for
@@ -853,8 +869,8 @@ uint32_t llama_dna::update() {
         // per-layer, and the graph reuse key (epoch) only needs to change when
         // *that* layer's topology changes.
         const uint32_t n_tok_prev = L->n_tok;
-        L->n_tok = L->n_tok_next;
-        L->n_read = L->n_tok_next;
+        L->n_tok = L->n_tok_next.load(std::memory_order_relaxed);
+        L->n_read = L->n_tok;
         L->n_slot = L->n_slot + (L->n_tok > n_tok_prev ? L->n_tok - n_tok_prev : 0);
 
         // Note: perplexity clears the KV cache per chunk (llama_memory_clear),
@@ -868,16 +884,26 @@ uint32_t llama_dna::update() {
         if (L->phase == LLAMA_DNA_PHASE_STATS && L->n_tok >= params.n_calib) {
             llama_dna_finalize_stats(*L);
             L->phase = LLAMA_DNA_PHASE_BIAS;
-            L->n_tok = L->n_tok_next = 0;
+            L->n_tok = 0;
+            L->n_tok_next.store(0, std::memory_order_relaxed);
             L->n_slot = 0;
             epoch++;
         } else if (L->phase == LLAMA_DNA_PHASE_BIAS && L->n_tok >= params.n_calib) {
             llama_dna_finalize_bias(*L);
             L->phase = LLAMA_DNA_PHASE_PREDICT;
             llama_dna_release_calibration_state(*L);
-            L->n_tok = L->n_tok_next = 0;
+            L->n_tok = 0;
+            L->n_tok_next.store(0, std::memory_order_relaxed);
             L->n_slot = 0;
             epoch++;
+        }
+    };
+    for (auto & [gate, L] : layers) {
+        update_layer(L.get());
+    }
+    for (auto & [down, experts] : moe_expert_layers) {
+        for (auto & [expert, L] : experts) {
+            update_layer(L.get());
         }
     }
     return epoch;
@@ -892,16 +918,16 @@ bool llama_dna::layer_is_predict(const llama_dna_layer * layer) {
 // MoE: one dna_layer per expert. gate_up_exps is [n_embd, 2*n_ff, n_expert] PAR
 // (gate rows 0..n_ff-1, up rows n_ff..2*n_ff-1); when null, gate_exps/up_exps are
 // the separate [n_embd, n_ff, n_expert] tensors. down_exps is [n_ff, n_embd, n_expert].
-// Per-expert layers live in `layers` keyed by the down_exps tensor pointer.
+// Per-expert layers are keyed by the down_exps tensor and expert index.
 llama_dna_layer * llama_dna::get_moe_expert(int il, int expert,
         const ggml_tensor * gate_up_exps, const ggml_tensor * gate_exps, const ggml_tensor * up_exps,
         const ggml_tensor * down_exps, enum llama_dna_act act) {
-    const ggml_tensor * key = down_exps;
-    auto it = layers.find(key);
-    if (it != layers.end()) {
+    auto & expert_layers = moe_expert_layers[down_exps];
+    auto it = expert_layers.find(expert);
+    if (it != expert_layers.end()) {
         return it->second.get();
     }
-    auto & slot = layers[key];
+    auto & slot = expert_layers[expert];
 
     auto reject = [&](const char * why) -> llama_dna_layer * {
         LLAMA_LOG_ERROR("%s: layer %d expert %d: DNA disabled: %s\n", __func__, il, expert, why);
@@ -922,7 +948,21 @@ llama_dna_layer * llama_dna::get_moe_expert(int il, int expert,
     if (expert < 0 || expert >= n_expert) {
         return reject("expert out of range");
     }
+    if (gate_w->ne[3] != 1 || up_w->ne[3] != 1 || down_exps->ne[3] != 1) {
+        return reject("unexpected expert tensor rank");
+    }
+    if (gate_up_exps && n_ff2 % 2 != 0) {
+        return reject("merged gate/up tensor has an odd row count");
+    }
     const int64_t n_ff = gate_up_exps ? n_ff2 / 2 : n_ff2;
+    if (up_w->ne[0] != n_embd || up_w->ne[1] != (gate_up_exps ? n_ff2 : n_ff) ||
+        up_w->ne[2] != n_expert) {
+        return reject("unexpected expert up shape");
+    }
+    if (!gate_up_exps &&
+        (gate_w->ne[2] != up_w->ne[2] || gate_w->ne[1] != up_w->ne[1])) {
+        return reject("unexpected expert gate shape");
+    }
     if (down_exps->ne[0] != n_ff || down_exps->ne[1] != n_embd || down_exps->ne[2] != n_expert) {
         return reject("unexpected expert down shape");
     }
@@ -976,13 +1016,24 @@ llama_dna_layer * llama_dna::get_moe_expert(int il, int expert,
     {
         std::vector<float> wf(L.n_embd);
         const ggml_type_traits * tr = ggml_get_type_traits(L.params->pred_type);
+        const bool use_flat_imatrix = llama_dna_uses_flat_imatrix(L.params->pred_type);
+        std::vector<float> flat_imatrix;
+        if (use_flat_imatrix) {
+            flat_imatrix.assign((size_t) L.n_embd, 1.0f);
+        }
+        GGML_ASSERT(use_flat_imatrix || tr->from_float_ref);
         L.pred_q.assign((size_t) L.n_ff*L.pred_row_size, 0);
         for (int64_t i = 0; i < L.n_ff; ++i) {
             const ggml_tensor * src = gate_up_exps ? gate_up_exps : gate_exps;
             const char * row = (const char *) src->data + expert*src->nb[2] + i*src->nb[1];
             const ggml_type_traits * wtr = ggml_get_type_traits(src->type);
             wtr->to_float(row, wf.data(), L.n_embd);
-            tr->from_float_ref(wf.data(), L.pred_q.data() + i*L.pred_row_size, L.n_embd);
+            void * dst = L.pred_q.data() + i*L.pred_row_size;
+            if (use_flat_imatrix) {
+                ggml_quantize_chunk(L.params->pred_type, wf.data(), dst, 0, 1, L.n_embd, flat_imatrix.data());
+            } else {
+                tr->from_float_ref(wf.data(), dst, L.n_embd);
+            }
         }
     }
 
@@ -1017,18 +1068,38 @@ llama_dna_moe_layer * llama_dna::get_moe_layer(int il,
 }
 
 void llama_dna::print_stats() const {
-    for (const auto & [gate, L] : layers) {
+    auto print_layer = [](const llama_dna_layer * L) {
         if (!L) {
-            continue;
+            return;
         }
         const uint64_t n_tok = L->pred_tok.load();
         if (n_tok == 0) {
-            LLAMA_LOG_ERROR("%s: layer %3d: phase %d, %u calibration tokens\n", __func__, L->il, (int) L->phase, L->n_tok);
-            continue;
+            if (L->is_moe) {
+                LLAMA_LOG_ERROR("llama_dna::print_stats: layer %3d expert %d: phase %d, %u calibration tokens\n",
+                        L->il, L->expert, (int) L->phase, L->n_tok);
+            } else {
+                LLAMA_LOG_ERROR("llama_dna::print_stats: layer %3d: phase %d, %u calibration tokens\n",
+                        L->il, (int) L->phase, L->n_tok);
+            }
+            return;
         }
-        LLAMA_LOG_ERROR("%s: layer %3d: %" PRIu64 " tokens predicted, active = %.1f%%, per token: observe %.3f ms, route %.3f ms, down %.3f ms\n",
-                __func__, L->il, n_tok, 100.0 * (double) L->pred_act.load() / ((double) n_tok * L->n_ff),
-                L->t_observe_us / (1000.0 * 2 * L->params->n_calib), L->t_route_us / (1000.0 * n_tok), L->t_down_us / (1000.0 * n_tok));
+        if (L->is_moe) {
+            LLAMA_LOG_ERROR("llama_dna::print_stats: layer %3d expert %d: %" PRIu64 " routed tokens predicted, active = %.1f%%\n",
+                    L->il, L->expert, n_tok,
+                    100.0 * (double) L->pred_act.load() / ((double) n_tok * L->n_ff));
+        } else {
+            LLAMA_LOG_ERROR("llama_dna::print_stats: layer %3d: %" PRIu64 " tokens predicted, active = %.1f%%, per token: observe %.3f ms, route %.3f ms, down %.3f ms\n",
+                    L->il, n_tok, 100.0 * (double) L->pred_act.load() / ((double) n_tok * L->n_ff),
+                    L->t_observe_us / (1000.0 * 2 * L->params->n_calib), L->t_route_us / (1000.0 * n_tok), L->t_down_us / (1000.0 * n_tok));
+        }
+    };
+    for (const auto & [gate, L] : layers) {
+        print_layer(L.get());
+    }
+    for (const auto & [down, experts] : moe_expert_layers) {
+        for (const auto & [expert, L] : experts) {
+            print_layer(L.get());
+        }
     }
 }
 
@@ -1037,15 +1108,17 @@ llama_dna_stats llama_dna::get_stats() const {
     s.enabled = true;
     s.calib_total = 2 * params.n_calib;
 
-    if (layers.empty()) {
+    if (layers.empty() && moe_expert_layers.empty()) {
         return s;
     }
 
-    for (const auto & [gate, L] : layers) {
+    std::vector<const llama_dna_layer *> states;
+    auto add_state = [&](const llama_dna_layer * L) {
         if (!L) {
             s.n_layers_off++;
-            continue;
+            return;
         }
+        states.push_back(L);
         s.n_layers_on++;
         s.meas_mlp_up += L->meas_mlp_up.load();
         s.meas_mlp_gate += L->meas_mlp_gate.load();
@@ -1053,15 +1126,33 @@ llama_dna_stats llama_dna::get_stats() const {
         switch (L->phase) {
             case LLAMA_DNA_PHASE_STATS:
                 s.n_phase_stats++;
-                s.calib_done = std::min(s.calib_done, L->n_tok);
                 break;
             case LLAMA_DNA_PHASE_BIAS:
                 s.n_phase_bias++;
-                s.calib_done = std::min(s.calib_done, params.n_calib + L->n_tok);
                 break;
             case LLAMA_DNA_PHASE_PREDICT:
                 s.n_phase_predict++;
                 break;
+        }
+    };
+    for (const auto & [gate, L] : layers) {
+        add_state(L.get());
+    }
+    bool moe_state_off = false;
+    for (const auto & [down, experts] : moe_expert_layers) {
+        for (const auto & [expert, L] : experts) {
+            moe_state_off = moe_state_off || !L;
+            add_state(L.get());
+        }
+    }
+
+    bool all_predict = !states.empty() && !moe_state_off;
+    uint32_t calib_done = s.calib_total;
+    for (const llama_dna_layer * L : states) {
+        if (L->phase != LLAMA_DNA_PHASE_PREDICT) {
+            all_predict = false;
+            const uint32_t done = L->phase == LLAMA_DNA_PHASE_STATS ? L->n_tok : params.n_calib + L->n_tok;
+            calib_done = std::min(calib_done, done);
         }
         const uint64_t n_tok = L->pred_tok.load();
         if (n_tok > 0) {
@@ -1077,41 +1168,19 @@ llama_dna_stats llama_dna::get_stats() const {
         }
     }
 
-    if (s.n_phase_predict > 0) {
-        // calibrate done, even if no layer has predicted yet this turn
-        s.calib_done = s.calib_total;
-    } else {
-        // still calibrating: slowest layer drives the reported progress
-        uint32_t done = s.calib_total;
-        for (const auto & [gate, L] : layers) {
-            if (!L) continue;
-            uint32_t d = L->phase == LLAMA_DNA_PHASE_STATS ? L->n_tok : params.n_calib + L->n_tok;
-            done = std::min(done, d);
-        }
-        s.calib_done = done;
-    }
+    s.calib_done = all_predict ? s.calib_total : (moe_state_off ? 0 : calib_done);
 
     {
         double sum = 0.0;
         int n = 0;
-        for (const auto & [gate, L] : layers) {
-            if (!L || L->pred_tok.load() == 0) continue;
+        for (const llama_dna_layer * L : states) {
+            if (L->pred_tok.load() == 0) continue;
             const double act = 100.0 * (double) L->pred_act.load() / ((double) L->pred_tok.load() * L->n_ff);
             sum += act;
             n++;
             s.pred_tokens = std::max(s.pred_tokens, (uint64_t) L->pred_tok.load());
         }
         s.act_avg = n > 0 ? sum / n : 0.0;
-    }
-
-    for (const auto & [key, M] : moe_layers) {
-        if (!M) continue;
-        for (llama_dna_layer * L : M->experts) {
-            if (!L) continue;
-            s.meas_mlp_up += L->meas_mlp_up.load();
-            s.meas_mlp_gate += L->meas_mlp_gate.load();
-            s.meas_mlp_down += L->meas_mlp_down.load();
-        }
     }
 
     return s;
@@ -1122,7 +1191,7 @@ bool llama_dna::moe_is_predict(const llama_dna_moe_layer * moe) {
         return false;
     }
     for (llama_dna_layer * L : moe->experts) {
-        if (L && L->phase != LLAMA_DNA_PHASE_PREDICT) {
+        if (!L || L->phase != LLAMA_DNA_PHASE_PREDICT) {
             return false;
         }
     }
@@ -1130,21 +1199,19 @@ bool llama_dna::moe_is_predict(const llama_dna_moe_layer * moe) {
 }
 
 void llama_dna::reset_measurement() {
-    for (const auto & [gate, L] : layers) {
+    auto reset_layer = [](llama_dna_layer * L) {
         if (L) {
             L->meas_mlp_up.store(0);
             L->meas_mlp_gate.store(0);
             L->meas_mlp_down.store(0);
         }
+    };
+    for (const auto & [gate, L] : layers) {
+        reset_layer(L.get());
     }
-    for (const auto & [key, M] : moe_layers) {
-        if (!M) continue;
-        for (llama_dna_layer * L : M->experts) {
-            if (L) {
-                L->meas_mlp_up.store(0);
-                L->meas_mlp_gate.store(0);
-                L->meas_mlp_down.store(0);
-            }
+    for (const auto & [down, experts] : moe_expert_layers) {
+        for (const auto & [expert, L] : experts) {
+            reset_layer(L.get());
         }
     }
 }
@@ -1154,12 +1221,13 @@ void llama_dna::print_turn_stats() const {
     // ALWAYS visible at ERROR level so the CLI (verbosity default ERROR) actually prints it.
     // Priority: if DNA is enabled, this line must surface, even without -lv 3.
     // LLAMA_LOG_ERROR is LOG_LEVEL_ERROR (1) <= threshold (1 by default).
-    if (s.n_phase_predict > 0) {
-        LLAMA_LOG_ERROR("DNA on (%d/%d layers) — prediction: %" PRIu64 " tokens, active min %.1f%% avg %.1f%% max %.1f%%\n",
+    if (s.n_phase_predict > 0 && s.calib_done >= s.calib_total) {
+        LLAMA_LOG_ERROR("DNA on (%d/%d layer/expert states) — prediction: %" PRIu64 " tokens, active min %.1f%% avg %.1f%% max %.1f%%\n",
                 s.n_layers_on, s.n_layers_on + s.n_layers_off, s.pred_tokens, s.act_min, s.act_avg, s.act_max);
     } else {
-        LLAMA_LOG_ERROR("DNA on (%d/%d layers) — calibration %u/%u (stats %d, bias %d)\n",
-                s.n_layers_on, s.n_layers_on + s.n_layers_off, s.calib_done, s.calib_total, s.n_phase_stats, s.n_phase_bias);
+        LLAMA_LOG_ERROR("DNA on (%d/%d layer/expert states) — calibration %u/%u (stats %d, bias %d, predict %d)\n",
+                s.n_layers_on, s.n_layers_on + s.n_layers_off, s.calib_done, s.calib_total,
+                s.n_phase_stats, s.n_phase_bias, s.n_phase_predict);
     }
 }
 
@@ -1224,7 +1292,7 @@ void llama_dna::op_observe(ggml_tensor * dst, int ith, int nth, void * userdata)
     }
 
     if (ith == 0) {
-        L.n_tok_next += (uint32_t) n_tokens; // accumulate; update() syncs n_tok = n_tok_next between graph builds
+        L.n_tok_next.fetch_add((uint32_t) n_tokens, std::memory_order_relaxed); // update() syncs between ubatches
         L.t_observe_us += ggml_time_us() - t_start;
     }
 }
@@ -1486,17 +1554,22 @@ void llama_dna::op_expert_observe(ggml_tensor * dst, int ith, int nth, void * us
     for (int64_t s = s0; s < s1; ++s) {
         for (int64_t t = 0; t < n_tokens; ++t) {
             const int32_t e = ((const int32_t *) sel->data)[t*sel->nb[1]/sizeof(int32_t) + s];
-            llama_dna_layer * L = M.experts[e];
-            if (!L) {
+            if (e < 0 || e >= M.n_expert) {
                 continue;
             }
+            llama_dna_layer * L = M.experts[e];
+            if (!L || L->phase == LLAMA_DNA_PHASE_PREDICT) {
+                continue;
+            }
+            const uint32_t sample = L->n_tok_next.fetch_add(1, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(L->observe_mutex);
             const float * xr = (const float *) ((const char *) x->data + t*x->nb[1]);
             const float * gr = (const float *) ((const char *) go->data + s*go->nb[1] + t*go->nb[2]);
             const float * ur = (const float *) ((const char *) uo->data + s*uo->nb[1] + t*uo->nb[2]);
             thread_local std::vector<uint8_t> xq_pred;
             xq_pred.assign(ggml_row_size(L->pred_vdt, L->n_embd), 0);
             L->pred_from_float(xr, xq_pred.data(), L->n_embd);
-            const uint32_t k = L->n_slot + (uint32_t) t;
+            const uint32_t k = L->n_slot + sample;
             for (int64_t i = 0; i < n_ff; ++i) {
                 const float ge = llama_dna_estimate_quant(*L, i, xq_pred.data());
                 const float g  = gr[i];
@@ -1526,23 +1599,18 @@ void llama_dna::op_expert_observe(ggml_tensor * dst, int ith, int nth, void * us
         }
     }
 
-    if (ith == 0) {
-        for (llama_dna_layer * L : M.experts) {
-            if (L) {
-                L->n_tok_next += (uint32_t) n_tokens;
-            }
-        }
-    }
 }
 
 // MoE ops: userdata is llama_dna_moe_layer*
-// op_expert_route: src0 = x, src1 = gate_up_exps, src2 = selected_experts
+// op_expert_route: src0 = x, src1 = gate or merged gate/up, src2 = up or merged gate/up,
+// src3 = selected_experts
 //   -> delta [n_ff, n_expert_used, n_tokens]
 void llama_dna::op_expert_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
     llama_dna_moe_layer & M = *(llama_dna_moe_layer *) userdata;
-    const ggml_tensor * x  = dst->src[0];
-    const ggml_tensor * gate_up = dst->src[1];
-    const ggml_tensor * sel = dst->src[2];
+    const ggml_tensor * x    = dst->src[0];
+    const ggml_tensor * gate = dst->src[1];
+    const ggml_tensor * up   = dst->src[2];
+    const ggml_tensor * sel  = dst->src[3];
 
     const int64_t n_tokens = x->ne[1];
     const int64_t n_slots  = sel->ne[0];
@@ -1554,8 +1622,12 @@ void llama_dna::op_expert_route(ggml_tensor * dst, int ith, int nth, void * user
     for (int64_t s = s0; s < s1; ++s) {
         for (int64_t t = 0; t < n_tokens; ++t) {
             const int32_t e = ((const int32_t *) sel->data)[t*sel->nb[1]/sizeof(int32_t) + s];
-            llama_dna_layer * L = M.experts[e];
             float * out = (float *) ((char *) dst->data + s*dst->nb[1] + t*dst->nb[2]);
+            if (e < 0 || e >= M.n_expert) {
+                memset(out, 0, n_ff*sizeof(float));
+                continue;
+            }
+            llama_dna_layer * L = M.experts[e];
             if (!L || L->phase != LLAMA_DNA_PHASE_PREDICT) {
                 memset(out, 0, n_ff*sizeof(float));
                 continue;
@@ -1571,6 +1643,7 @@ void llama_dna::op_expert_route(ggml_tensor * dst, int ith, int nth, void * user
                 L->from_float_up(xr, xq_up.data(), L->n_embd);
             }
             const void * xq_u = L->vdt_gate == L->vdt_up ? xq_gate.data() : xq_up.data();
+            uint64_t n_active = 0;
             for (int64_t i = 0; i < n_ff; ++i) {
                 const float ge = llama_dna_estimate_quant(*L, i, xq_pred.data());
                 if (fabsf(ge - L->med_est[i]) < L->band[i]) {
@@ -1578,11 +1651,19 @@ void llama_dna::op_expert_route(ggml_tensor * dst, int ith, int nth, void * user
                     continue;
                 }
                 float g, u;
-                const char * grow = (const char *) gate_up->data + e*gate_up->nb[2] + i*gate_up->nb[1];
-                const char * urow = (const char *) gate_up->data + e*gate_up->nb[2] + (i + n_ff)*gate_up->nb[1];
+                const char * grow = (const char *) gate->data + e*gate->nb[2] + i*gate->nb[1];
+                const char * urow = (const char *) up->data + e*up->nb[2] +
+                    (L->gate_up_exps ? i + n_ff : i)*up->nb[1];
                 L->vec_dot_gate((int) L->n_embd, &g, 0, grow, 0, xq_gate.data(), 0, 1);
                 L->vec_dot_up  ((int) L->n_embd, &u, 0, urow, 0, xq_u,           0, 1);
                 out[i] = llama_dna_act(L->act, g) * u - L->mu[i];
+                n_active++;
+            }
+            L->pred_tok.fetch_add(1, std::memory_order_relaxed);
+            L->pred_act.fetch_add(n_active, std::memory_order_relaxed);
+            if (L->params->measure) {
+                L->meas_mlp_gate.fetch_add(n_active * (uint64_t) L->n_embd, std::memory_order_relaxed);
+                L->meas_mlp_up.fetch_add(n_active * (uint64_t) L->n_embd, std::memory_order_relaxed);
             }
         }
     }
@@ -1624,6 +1705,9 @@ void llama_dna::op_expert_down(ggml_tensor * dst, int ith, int nth, void * userd
 
             const int32_t e =
                 ((const int32_t *) sel->data)[t*sel->nb[1]/sizeof(int32_t) + s];
+            if (e < 0 || e >= M.n_expert) {
+                continue;
+            }
             llama_dna_layer * L = M.experts[e];
             if (!L) {
                 continue;
@@ -1640,6 +1724,11 @@ void llama_dna::op_expert_down(ggml_tensor * dst, int ith, int nth, void * userd
                         weight * d[i],
                     });
                 }
+            }
+            if (ith == 0 && L->params->measure) {
+                L->meas_mlp_down.fetch_add(
+                    (uint64_t) active.size() * (uint64_t) L->n_embd,
+                    std::memory_order_relaxed);
             }
         }
 
@@ -1659,6 +1748,9 @@ void llama_dna::op_expert_down(ggml_tensor * dst, int ith, int nth, void * userd
             for (int64_t s = 0; s < n_slots; ++s) {
                 const int32_t e =
                     ((const int32_t *) sel->data)[t*sel->nb[1]/sizeof(int32_t) + s];
+                if (e < 0 || e >= M.n_expert) {
+                    continue;
+                }
                 llama_dna_layer * L = M.experts[e];
                 if (!L) {
                     continue;
