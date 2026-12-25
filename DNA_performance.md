@@ -215,9 +215,51 @@ final PPL estimate.
 ### Benchmarking
 
 - [ ] Measure load/setup and calibration time separately from steady-state prediction.
-- [ ] Measure prompt throughput and decode throughput/latency. Make it into a performance regression test.
+- [x] Measure prompt throughput and decode throughput/latency. Make it into a performance regression test.
 - [ ] Measure per-layer active fraction and route/down timings.
 - [ ] Change the default batch guard only after sparse/dense crossover evidence supports it.
+
+#### Ook CPU measurements (2026-12-25)
+
+Platform: Ook, Ryzen 9 5900X 12-Core/24-thread CPU, Linux, build
+`f79a97947` (`12316`). Model:
+`gemma-4-E2B-it-UD-IQ3_XXS.gguf` (2.20 GiB, 4.65 B parameters), mmap load,
+batch/ubatch 512. Dense and DNA runs used the same model and thread settings.
+DNA settings: `LLAMA_DNA_PRED=iq4_xs`, `LLAMA_DNA_MAX_BATCH=512`,
+`LLAMA_DNA_T=0.5`, `LLAMA_DNA_CALIB=512`, `LLAMA_DNA_MIN_ACTIVE=0.02`,
+`LLAMA_DNA_ZMODE=0`, and `LLAMA_GRAPH_REUSE_DISABLE=1`. Each test used 3
+repetitions.
+
+Thread sweep, pp512 and tg128 (tokens/s):
+
+| threads | dense pp512 | DNA pp512 | DNA/dense | dense tg128 | DNA tg128 | DNA/dense |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 368.30 | 370.15 | +0.50% | 18.91 | 19.11 | +1.06% |
+| 8 | 660.39 | 659.43 | -0.15% | 28.09 | 28.01 | -0.28% |
+| 10 | 744.69 | 740.60 | -0.55% | 29.64 | 29.79 | +0.51% |
+| 12 | 693.02 | 835.13 | +20.51% | 26.80 | 29.76 | +11.04% |
+| 16 | 813.21 | 815.07 | +0.23% | 26.68 | 26.11 | -2.14% |
+| 24 | 811.44 | 811.16 | -0.03% | 26.90 | 26.74 | -0.63% |
+
+The 12-thread dense pp512 value was anomalously 693.02 t/s relative to the
+10-thread and 16-thread points, while the matched DNA run reached 835.13 t/s.
+The 12-thread DNA result is therefore not evidence of DNA speedup until
+repeated paired runs confirm it. Excluding that outlier, prompt throughput
+peaks near 16 threads for dense and DNA (813–815 t/s). Decode peaks near
+10–12 threads (29.64–29.79 t/s).
+
+4-thread setup-inclusive measurement, pp2048 + tg128 (tokens/s):
+
+| mode | pp2048 | tg128 | pp2048+tg128 |
+|---|---:|---:|---:|
+| dense | 376.523 | 19.497 | 165.159 |
+| DNA/iq4_xs | 366.733 | 18.811 | 163.062 |
+| DNA/dense | -2.60% | -3.52% | -1.27% |
+
+These runs include calibration/setup and do not demonstrate steady-state DNA
+speedup. They are particularly sensitive to the batch guard and calibration
+phase, since the 512-token calibration interval leaves little or no time for
+DNA prediction in short pp512 runs.
 
 ### Future topics
 
