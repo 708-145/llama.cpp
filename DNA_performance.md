@@ -241,12 +241,23 @@ Thread sweep, pp512 and tg128 (tokens/s):
 | 16 | 813.21 | 815.07 | +0.23% | 26.68 | 26.11 | -2.14% |
 | 24 | 811.44 | 811.16 | -0.03% | 26.90 | 26.74 | -0.63% |
 
-The 12-thread dense pp512 value was anomalously 693.02 t/s relative to the
-10-thread and 16-thread points, while the matched DNA run reached 835.13 t/s.
-The 12-thread DNA result is therefore not evidence of DNA speedup until
-repeated paired runs confirm it. Excluding that outlier, prompt throughput
-peaks near 16 threads for dense and DNA (813–815 t/s). Decode peaks near
-10–12 threads (29.64–29.79 t/s).
+The original 12-thread dense pp512 value (693.02 t/s) was anomalous. A paired
+12-thread rerun, 5 rounds in alternating order with 5 repetitions per round,
+gave 829.16 t/s dense and 811.46 t/s DNA pp512 (DNA/dense -2.14%). It gave
+27.97 t/s dense and 27.92 t/s DNA tg128 (DNA/dense -0.18%). Prompt and decode
+throughput are therefore approximately equal at 12 threads after calibration:
+there is no measured DNA speedup.
+
+Repeated paired rows (pp512/tg128):
+
+| round | dense pp512 | DNA pp512 | dense tg128 | DNA tg128 |
+|---:|---:|---:|---:|---:|
+| 1 | 840.75 | 744.04 | 26.92 | 25.76 |
+| 2 | 837.39 | 830.91 | 27.27 | 29.83 |
+| 3 | 825.07 | 836.47 | 29.09 | 29.57 |
+| 4 | 839.23 | 810.42 | 30.07 | 26.77 |
+| 5 | 803.36 | 835.45 | 26.49 | 27.66 |
+| mean | 829.16 | 811.46 | 27.97 | 27.92 |
 
 4-thread setup-inclusive measurement, pp2048 + tg128 (tokens/s):
 
