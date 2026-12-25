@@ -1246,6 +1246,65 @@ static int test_dna_context_phase_transition(const size_t seed, const float stde
     return 0;
 }
 
+static void test_measure_model(
+        const llm_arch arch, const bool moe, const size_t seed, const float stdev) {
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe);
+    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx = 0;
+    cparams.n_threads = 2;
+    cparams.n_threads_batch = 2;
+    cparams.measure = true;
+
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+    if (!ctx) {
+        throw std::runtime_error("failed to create measurement test context");
+    }
+
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const std::vector<llama_token> tokens = get_tokens(2, n_vocab, seed);
+    common_batch batch(ctx.get());
+    for (uint32_t i = 0; i < tokens.size(); ++i) {
+        batch.add(tokens[i], i, 0, i + 1 == tokens.size());
+    }
+    if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+        throw std::runtime_error("measurement test decode failed");
+    }
+
+    const llama_measure_stats measured = llama_measure_get_stats(ctx.get());
+    if (measured.mlp_up == 0 || measured.mlp_gate == 0 ||
+            measured.mlp_down == 0 || measured.attention == 0) {
+        throw std::runtime_error("measurement test did not count all dense weight groups");
+    }
+
+    if (moe) {
+        bool found_selection = false;
+        for (size_t i = 0; i < llama_measure_get_moe_count(ctx.get()); ++i) {
+            const llama_measure_moe_stats expert = llama_measure_get_moe(ctx.get(), i);
+            if (expert.selections == 0) {
+                continue;
+            }
+            if (expert.total_selections < expert.selections ||
+                    !std::isfinite(expert.usage) || expert.usage <= 0.0 ||
+                    !std::isfinite(expert.avg_contribution) || expert.avg_contribution <= 0.0) {
+                throw std::runtime_error("measurement test returned invalid MoE expert statistics");
+            }
+            found_selection = true;
+        }
+        if (!found_selection) {
+            throw std::runtime_error("measurement test did not report MoE expert selections");
+        }
+    }
+}
+
+static int test_measure(const size_t seed, const float stdev) {
+    test_measure_model(LLM_ARCH_LLAMA, false, seed, stdev);
+    test_measure_model(LLM_ARCH_QWEN3MOE, true, seed, stdev);
+    std::printf("measurement test passed\n");
+    return 0;
+}
+
 // entries [n/4, n/2) are embd rows, decoded either as token/embd/token chunks or as one mixed batch
 // returns the llama_process() error code
 static int32_t get_logits_mixed(
@@ -2388,6 +2447,7 @@ int main(int argc, char ** argv) {
     const char * target_backend = nullptr;
     bool kv_shift = false;
     bool dna_phase_test = false;
+    bool measure_test = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2469,6 +2529,8 @@ int main(int argc, char ** argv) {
             kv_shift = true;
         } else if (strcmp(argv[i], "--dna-phase-test") == 0) {
             dna_phase_test = true;
+        } else if (strcmp(argv[i], "--measure-test") == 0) {
+            measure_test = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -2492,6 +2554,9 @@ int main(int argc, char ** argv) {
         }
         if (dna_phase_test) {
             return test_dna_context_phase_transition(seed, stdev);
+        }
+        if (measure_test) {
+            return test_measure(seed, stdev);
         }
         const int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
         if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_LLAMA4) && target_backend == nullptr) {

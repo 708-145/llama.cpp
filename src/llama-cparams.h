@@ -58,7 +58,7 @@ struct llama_cparams {
     bool dna;
     bool measure;
     const char * dna_pred;   // DNA predictor name (nullptr/"xor" = xor, else ggml type name); see llama_context_params::dna_pred
-    bool warmup;             // TODO: remove [TAG_LLAMA_GRAPH_NO_WARMUP]
+    bool warmup = false;     // TODO: remove [TAG_LLAMA_GRAPH_NO_WARMUP]
     bool op_offload;
     bool kv_unified;
     bool kv_quantized;       // quantized K or V cache: the cache may rotate Q/K/V and the attention output
