@@ -522,5 +522,146 @@ The following restrictions are currently enforced. Each has a corresponding TODO
 | 10 ✅ | **Stats print only at context destruction** — previous: `LLAMA_DNA_VERBOSE=1` only printed at destruction, no per-turn stats. | ✅ Fixed: server-side per-turn `LLAMA_LOG_INFO` in `server_slot::print_timings()` (`tools/server/server-context.cpp`) via `llama_dna::get_stats()` (`src/llama-dna.cpp`) and `llama_get_dna()` (`include/llama.h`, `src/llama.cpp`, `src/llama-context.cpp`). Shows on/off per layer, calibration `done/total` with phase breakdown, and prediction min/avg/max active fraction. Visible with `-lv 3` (INFO). |
 | 11 ✅ | ~~**`--no-repack` referenced in the env table does not exist**~~ — The flag now exists (`common/arg.cpp:2395` `-nr`/`--no-repack`); it gates the CPU repack extra-buffer (`use_extra_bufts`, default on). DNA forces `--no-repack` on (`common/arg.cpp:917` post-parse: `params.no_extra_bufts = true`, so `use_extra_bufts=false` down to `make_cpu_buft_list`, `src/llama-model.cpp:1262`), and throws if the user supplied an incompatible explicit override. | ✅ Fixed: `--dna` defaults `--load-mode=mmap` and `--no-repack` via parse-time mutation in `common/arg.cpp` (before `common_model_params_to_llama`, which also asserts the invariants). DNA no longer depends on the user remembering `--no-repack`. `--fit` still correctly forces `no_alloc=true` for probe measurement only; the `no_alloc` workaround (`--fit off`) is orthogonal. |
 | 12 ✅ | **mmap mode** | Works today via `CPU_Mapped` buffer (`ggml/src/ggml-backend.cpp:2958`), which DNA whitelists (`src/llama-dna.cpp:284`), so `w->data` reads valid bytes via the mapping. Remaining gap is sparse/lazy I/O: `lazy_mode` (`TENSOR_READ_LAZY`, `common/arg.cpp:2681`, `src/llama-model-loader.cpp:1183`, requires mmap) and per-neuron unmapping (`unmap_weight`, `src/llama-model-loader.cpp:1620`) are not implemented for DNA, so silent rows still cost a page fault per touch and a cold neuron's 4K page is only skipped if never touched. | TODO: per-neuron read path / `madvise(DONTNEED)` for silent rows; today DNA reads `w->data` rows directly and will fault any touched page. |
+| 13 ⏳ | **Weight-processing and MoE observation** | `--measure` is specified but not implemented. Counts must cover MLP up/gate/down and attention weight processing per completed response, with DNA active-neuron counts instead of dense full-neuron counts. MoE runs must additionally report per-layer/per-expert selection count, usage, and average normalized router contribution at run completion. | TODO: implement CLI/API counters and per-response/per-run reporting. |
+
+### Weight-processing observation specification
+
+Add a `--measure` CLI flag for observing the actual weights processed while
+matrix-multiply operations execute for a response. `--measure` is independent
+of `--dna`; when DNA is disabled it reports dense weight processing, and when
+DNA is enabled it reports skipped and executed MLP work according to the
+active-neuron decisions.
+
+The measurement window starts before prompt evaluation and ends after the
+complete response has been generated. Counts are reported once when a response
+finishes and reset for the next response. Warmup/graph-probe execution must not
+be included. Parallel or speculative decoding paths must account for all
+weight-processing work actually evaluated for the response, including rejected
+draft work.
+
+Counts are number of weight elements processed across the response, not logical
+matmul operation counts:
+
+- **MLP up**: sum of up-projection weight elements used for every evaluated MLP
+  input. For each executed dense row, this is `n_embd` processed weights;
+  summed across rows and response tokens.
+- **MLP gate**: sum of gate-projection weight elements used for every evaluated
+  MLP input. For each executed dense row, this is `n_embd` processed weights;
+  summed across rows and response tokens.
+- **MLP down**: sum of down-projection weight elements used for every evaluated
+  MLP input. For each executed dense column, this is `n_embd` processed weights;
+  summed across columns and response tokens.
+- **Attention**: sum of weight elements used by the attention projection
+  matrices. For a standard transformer this includes Q, K, V, and output (`O`)
+  projections. Architecture variants report the concrete projection weights
+  actually executed, but not attention score or softmax work.
+
+Dense mode counts all weight elements in each executed MLP or attention
+projection tensor. If a weight matrix has dimensions `[n_out, n_in]` and is
+evaluated for `n_tokens`, its contribution is
+`n_tokens * n_out * n_in` processed weights.
+
+For DNA-predict mode, MLP up and gate counts include only the weight elements
+of active-neuron rows actually executed. For each layer/token, the count is
+`n_active_up_gate[i] * n_embd` per up or gate projection. MLP down includes only
+the weight elements of active-neuron columns actually executed:
+`n_active_down[i] * n_embd` per token. Calibration and dense-batch fallback use
+the dense formula for the affected layers and tokens. Predictor/route weight
+processing is not included in MLP up/gate/down counts; a separate active-fraction
+statistic may report it.
+
+The human-readable result format reports processed-weight counts with a G or T
+suffix for readability:
+
+```text
+processed weights:
+  MLP up:     <count>
+  MLP gate:   <count>
+  MLP down:   <count>
+  Attention:  <count>
+```
+
+example:
+```text
+processed weights:
+  MLP up:     1.12T
+  MLP gate:   1.12T
+  MLP down:   0.79T
+  Attention:  3.82T
+```
+
+The server API must expose the same processed-weight counters in the final
+response metadata as:
+
+```json
+{
+  "processed_weights": {
+    "mlp_up": 123,
+    "mlp_gate": 123,
+    "mlp_down": 123,
+    "attention": 456
+  }
+}
+```
+
+CLI-only tools should print the human-readable block after each completed
+response. Server responses must print or attach the counters only for the
+completed response and must not mutate or reuse prior response counters. The
+feature must have zero effect on graph construction and numerical output when
+disabled.
+
+When `--measure` is used with a MoE model, also collect expert-routing
+statistics for the complete run. This report is separate from the per-response
+processed-weight counters: the weight counters reset after each response, while
+expert usage accumulates from prompt evaluation and all generated responses
+until the complete CLI/server run ends. Warmup and graph-probe routing must not
+be included.
+
+For every MoE layer and expert, report:
+
+- **Selections**: number of times that expert was selected for an evaluated
+  token slot.
+- **Usage**: `selections / total_selections_in_that_layer`, where
+  `total_selections_in_that_layer` is the number of expert-selection slots
+  across all evaluated tokens (`n_tokens * top_k`).
+- **Average contribution**: mean normalized router weight assigned to that
+  expert when selected. This is
+  `sum(router_weight) / selections`, using the expert weights produced by the
+  model's routing/normalization process. A total contribution
+  `sum(router_weight)` may also be printed for verification.
+
+If an expert is never selected, its selections are `0`, usage is `0`, and
+average contribution is `0`.
+
+The human-readable result format is printed once after the complete run:
+
+```text
+MoE expert usage:
+  layer  0 expert  0: selections=1234 usage=12.34% avg_contribution=0.321
+  layer  0 expert  1: selections= 987 usage= 9.87% avg_contribution=0.287
+  ...
+```
+
+The server API should expose the complete-run statistics at run completion
+without changing per-response result objects:
+
+```json
+{
+  "moe_expert_usage": [
+    {
+      "layer": 0,
+      "expert": 0,
+      "selections": 1234,
+      "usage": 0.1234,
+      "avg_contribution": 0.321,
+      "total_contribution": 396.114
+    }
+  ]
+}
+```
+
+Counts and weights must cover the routing decisions actually used for prompt,
+generation, and speculative draft verification. Rejected draft tokens that are
+not used by the main response do not contribute expert usage.
 
 Per layer the runtime state holds the packed gate (1 + 16/B bpw), the transposed f16 copy of W_down (2 bpw) and the per-neuron `med`, `band`, `mu` plus `c0`. Calibration messages are logged at info level (`--verbose` in the tools).
