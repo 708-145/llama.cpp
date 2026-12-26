@@ -2553,6 +2553,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_DNA"));
     add_opt(common_arg(
+        {"--nodown"},
+        "use the regular full down projection with --dna (no effect without --dna)",
+        [](common_params & params) {
+            params.dna_nodown = true;
+        }
+    ));
+    add_opt(common_arg(
         {"--measure"},
         "count processed MLP/attention weights and report MoE expert usage",
         [](common_params & params) {

@@ -9,6 +9,7 @@
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
 #include "../src/llama-dna.h"
+#include "../src/llama-model.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -1173,7 +1174,7 @@ static std::vector<float> get_logits(
     return ret;
 }
 
-static int test_dna_context_phase_transition(const size_t seed, const float stdev) {
+static int test_dna_context_phase_transition(const size_t seed, const float stdev, bool nodown = false) {
     gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_LLAMA, false);
     llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
 
@@ -1183,6 +1184,8 @@ static int test_dna_context_phase_transition(const size_t seed, const float stde
     cparams.n_threads_batch = 2;
     cparams.n_ubatch = 2;
     cparams.dna = true;
+    cparams.dna_nodown = nodown;
+    cparams.measure = nodown;
 
     llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
     if (!ctx) {
@@ -1192,6 +1195,9 @@ static int test_dna_context_phase_transition(const size_t seed, const float stde
     const auto * dna = static_cast<const llama_dna *>(llama_get_dna(ctx.get()));
     if (!dna || dna->params.n_calib != 2) {
         throw std::runtime_error("DNA phase test requires LLAMA_DNA_CALIB=2");
+    }
+    if (dna->params.nodown != nodown) {
+        throw std::runtime_error("DNA nodown setting did not reach the context");
     }
 
     const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
@@ -1242,7 +1248,23 @@ static int test_dna_context_phase_transition(const size_t seed, const float stde
     GGML_ASSERT(predicted.n_phase_predict == n_dna_layers);
     GGML_ASSERT(predicted.pred_tokens > 0);
 
-    std::printf("DNA context phase-transition test passed\n");
+    if (nodown) {
+        llama_measure_reset_response(ctx.get());
+        decode(1);
+
+        uint64_t expected_down = 0;
+        for (const auto & layer : model->layers) {
+            if (layer.ffn_down) {
+                expected_down += (uint64_t) layer.ffn_down->ne[0] * (uint64_t) layer.ffn_down->ne[1];
+            }
+        }
+        const llama_measure_stats measured = llama_measure_get_stats(ctx.get());
+        if (expected_down == 0 || measured.mlp_down != expected_down) {
+            throw std::runtime_error("DNA --nodown did not use the full regular down projection");
+        }
+    }
+
+    std::printf("DNA context phase-transition test passed%s\n", nodown ? " with --nodown" : "");
     return 0;
 }
 
@@ -2447,6 +2469,7 @@ int main(int argc, char ** argv) {
     const char * target_backend = nullptr;
     bool kv_shift = false;
     bool dna_phase_test = false;
+    bool dna_nodown_test = false;
     bool measure_test = false;
 
     int verbosity = LOG_LEVEL_ERROR;
@@ -2529,6 +2552,8 @@ int main(int argc, char ** argv) {
             kv_shift = true;
         } else if (strcmp(argv[i], "--dna-phase-test") == 0) {
             dna_phase_test = true;
+        } else if (strcmp(argv[i], "--dna-nodown-test") == 0) {
+            dna_nodown_test = true;
         } else if (strcmp(argv[i], "--measure-test") == 0) {
             measure_test = true;
         } else {
@@ -2554,6 +2579,9 @@ int main(int argc, char ** argv) {
         }
         if (dna_phase_test) {
             return test_dna_context_phase_transition(seed, stdev);
+        }
+        if (dna_nodown_test) {
+            return test_dna_context_phase_transition(seed, stdev, true);
         }
         if (measure_test) {
             return test_measure(seed, stdev);

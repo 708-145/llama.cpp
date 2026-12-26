@@ -522,6 +522,7 @@ struct common_params {
     enum llama_load_mode  load_mode  = LLAMA_LOAD_MODE_AUTO; // how to load the model
     bool                measure    = false;               // count processed weights and MoE routing
     bool                dna        = false;               // enable Dynamic Neuron Activation (DNA); forces mmap + no-repack
+    bool                dna_nodown = false;               // use the regular full down projection in DNA mode
     std::string         dna_pred;                         // DNA predictor: "" = iq4_xs (default), otherwise a ggml type name; implies dna
     bool                repack_explicit = false;          // set by --repack/-nr parsing (detected there); --dna + explicit --repack is a hard error
 

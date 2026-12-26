@@ -272,6 +272,37 @@ speedup. They are particularly sensitive to the batch guard and calibration
 phase, since the 512-token calibration interval leaves little or no time for
 DNA prediction in short pp512 runs.
 
+#### Ook CPU comparison: dense, DNA, and `--nodown` (2026-12-26)
+
+Platform: Ook, Ryzen 9 5900X 12-Core/24-thread CPU, Linux, build
+`136ad19e2` plus the uncommitted `--nodown` changes. Model:
+`gemma-4-E2B-it-UD-IQ3_XXS.gguf` (2.20 GiB). CPU-only `llama-cli` runs used
+4 threads, mmap, context 4096, batch/ubatch 512, the same repeated-hello
+prompt (2,215 prompt-eval tokens), and 256 generated tokens. Each mode ran
+three times in rotated order. DNA settings were `LLAMA_DNA_PRED=iq4_xs`,
+`LLAMA_DNA_MAX_BATCH=512`, `LLAMA_DNA_T=0.5`, `LLAMA_DNA_CALIB=32`,
+`LLAMA_DNA_MIN_ACTIVE=0.02`, `LLAMA_DNA_ZMODE=0`, and
+`LLAMA_GRAPH_REUSE_DISABLE=1`. The smaller calibration interval is deliberate:
+all 35 states reached prediction in every DNA run, each predicting for 1,438
+tokens. The default DNA runs averaged 31.2% active neurons (13.6%-48.6%
+across states); `--nodown` averaged 35.4% (21.0%-45.8%).
+
+Prompt and generation throughput (tokens/s):
+
+| mode | prompt runs | prompt mean | generation runs | generation mean |
+|---|---:|---:|---:|---:|
+| dense | 337.8, 339.7, 331.9 | 336.5 | 17.4, 17.4, 17.4 | 17.4 |
+| DNA | 84.8, 83.6, 83.4 | 83.9 | 5.0, 4.9, 5.0 | 5.0 |
+| DNA `--nodown` | 186.6, 187.3, 185.0 | 186.3 | 16.3, 16.5, 16.2 | 16.3 |
+
+Compared with regular DNA, `--nodown` was 2.22x faster on prompt processing
+and 3.29x faster during generation. It was still 44.6% slower than dense on
+the prompt, while generation was within 6.1% of dense. This supports the
+expected tradeoff: computing the full down projection removes most of the
+sparse-down decode cost, at the expense of prompt throughput. These are
+setup-inclusive CLI measurements on one model and CPU; calibration was
+shortened to ensure all DNA states were actually in prediction mode.
+
 #### Isolated down-projection measurements (2026-12-25)
 
 Platform: Ook, Ryzen 9 5900X 12-Core/24-thread CPU, Linux, build

@@ -485,6 +485,24 @@ static void llama_dna_finalize_bias(llama_dna_layer & L) {
         }
     }
 
+    if (L.params->nodown) {
+        if (L.is_moe) {
+            LLAMA_LOG_ERROR("%s: layer %3d expert %d: bias over %u tokens: active = %.1f%%, full down projection (sparse down preparation skipped)\n",
+                    __func__, L.il, L.expert, L.n_tok, 100.0*act_frac);
+        } else {
+            LLAMA_LOG_ERROR("%s: layer %3d: bias over %u tokens: active = %.1f%%, full down projection (sparse down preparation skipped)\n",
+                    __func__, L.il, L.n_tok, 100.0*act_frac);
+        }
+
+        std::vector<float>().swap(L.res);
+        std::vector<double>().swap(L.mu_sum);
+        std::vector<double>().swap(L.sum_h2);
+        std::vector<double>().swap(L.sum_h2_act);
+        std::vector<uint32_t>().swap(L.mu_cnt);
+        std::vector<uint32_t>().swap(L.n_act);
+        return;
+    }
+
     // c0 = down_s * (Wdown @ mu + down_b). The sparse delta projection stores
     // down_s * Wdown in IQ3_CXS2 blocks, so op_down needs no extra multiply.
     L.c0.assign(L.n_embd, 0.0f);
@@ -1343,7 +1361,7 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
             for (int64_t i = i0; i < i1; ++i) {
                 const float ge = llama_dna_estimate_quant(L, i, xq_pred.data());
                 if (fabsf(ge - L.med_est[i]) < L.band[i]) {
-                    out[i] = 0.0f;
+                    out[i] = L.params->nodown ? L.mu[i] : 0.0f;
                     continue;
                 }
                 float g, u;
@@ -1357,7 +1375,8 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
                     u += L.up_b[(size_t) i];
                 }
                 u *= L.up_s;
-                out[i] = llama_dna_act(L.act, g) * u - L.mu[i];
+                const float h = llama_dna_act(L.act, g) * u;
+                out[i] = L.params->nodown ? h : h - L.mu[i];
                 n_act++;
             }
             continue;
@@ -1369,7 +1388,7 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
         for (int64_t i = i0; i < i1; ++i) {
             const float ge = llama_dna_estimate_quant(L, i, xq_pred.data());
             if (fabsf(ge - L.med_est[i]) < L.band[i]) {
-                out[i] = 0.0f;
+                out[i] = L.params->nodown ? L.mu[i] : 0.0f;
                 continue;
             }
             const size_t output_row = (size_t) (i - i0);
@@ -1430,7 +1449,8 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
                 u += L.up_b[(size_t) i];
             }
             u *= L.up_s;
-            out[i] = llama_dna_act(L.act, g) * u - L.mu[i];
+            const float h = llama_dna_act(L.act, g) * u;
+            out[i] = L.params->nodown ? h : h - L.mu[i];
             n_act++;
         }
     }
@@ -1647,7 +1667,7 @@ void llama_dna::op_expert_route(ggml_tensor * dst, int ith, int nth, void * user
             for (int64_t i = 0; i < n_ff; ++i) {
                 const float ge = llama_dna_estimate_quant(*L, i, xq_pred.data());
                 if (fabsf(ge - L->med_est[i]) < L->band[i]) {
-                    out[i] = 0.0f;
+                    out[i] = L->params->nodown ? L->mu[i] : 0.0f;
                     continue;
                 }
                 float g, u;
@@ -1656,7 +1676,8 @@ void llama_dna::op_expert_route(ggml_tensor * dst, int ith, int nth, void * user
                     (L->gate_up_exps ? i + n_ff : i)*up->nb[1];
                 L->vec_dot_gate((int) L->n_embd, &g, 0, grow, 0, xq_gate.data(), 0, 1);
                 L->vec_dot_up  ((int) L->n_embd, &u, 0, urow, 0, xq_u,           0, 1);
-                out[i] = llama_dna_act(L->act, g) * u - L->mu[i];
+                const float h = llama_dna_act(L->act, g) * u;
+                out[i] = L->params->nodown ? h : h - L->mu[i];
                 n_active++;
             }
             L->pred_tok.fetch_add(1, std::memory_order_relaxed);

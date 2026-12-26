@@ -88,6 +88,7 @@ struct llama_dna_params {
     int      max_batch  = 32;    // larger batches use the dense FFN, skipping neurons only pays off when memory bound
     int      verbose    = 0;
     bool     measure    = false;
+    bool     nodown     = false; // use regular full down matmul; skip sparse down preparation
     enum llama_dna_pred_kind pred_kind = LLAMA_DNA_PRED_QUANT;
     enum ggml_type           pred_type = GGML_TYPE_IQ4_XS; // quant predictor type
 

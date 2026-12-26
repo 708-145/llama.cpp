@@ -2291,7 +2291,16 @@ ggml_tensor * llm_graph_context::build_ffn(
         }
         ggml_tensor * args[3] = { cur, gate, up };
         cur = ggml_custom_4d(ctx0, GGML_TYPE_F32, gate->ne[1], cur->ne[1], 1, 1, args, 3, llama_dna::op_route, GGML_N_TASKS_MAX, dna_layer);
-        cb(cur, "dna_delta", il);
+        cb(cur, dna->params.nodown ? "dna_hidden" : "dna_delta", il);
+
+        if (dna->params.nodown) {
+            cur = build_lora_mm(down, cur);
+            cb(cur, "ffn_down", il);
+            if (down_b) {
+                cur = ggml_add(ctx0, cur, down_b);
+            }
+            return cur;
+        }
 
         ggml_tensor * args_down[1] = { cur };
         cur = ggml_custom_4d(ctx0, GGML_TYPE_F32, down->ne[1], cur->ne[1], 1, 1, args_down, 1, llama_dna::op_down, GGML_N_TASKS_MAX, dna_layer);
@@ -2937,15 +2946,21 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ggml_tensor * delta = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_ff_exp, n_expert_used, n_tokens, 1,
                 args_route, 4,
                 llama_dna::op_expert_route, GGML_N_TASKS_MAX, dna_moe);
-        cb(delta, "dna_expert_delta", il);
-        ggml_tensor * w2d = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
-        ggml_tensor * args_down[3] = { delta, w2d, selected_experts };
-        experts = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd, n_tokens, 1, 1,
-                args_down, 3,
-                llama_dna::op_expert_down, GGML_N_TASKS_MAX, dna_moe);
-        cb(experts, "dna_moe_down", il);
-        // calibration observer is not used in predict path; the DNA delta already
-        // includes the -mu term, and c0 is added in op_expert_down.
+        if (dna->params.nodown) {
+            cb(delta, "dna_expert_hidden", il);
+            experts = build_lora_mm_id(down_exps, delta, selected_experts, nullptr, true, il);
+            cb(experts, "ffn_moe_down", il);
+        } else {
+            cb(delta, "dna_expert_delta", il);
+            ggml_tensor * w2d = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
+            ggml_tensor * args_down[3] = { delta, w2d, selected_experts };
+            experts = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd, n_tokens, 1, 1,
+                    args_down, 3,
+                    llama_dna::op_expert_down, GGML_N_TASKS_MAX, dna_moe);
+            cb(experts, "dna_moe_down", il);
+            // calibration observer is not used in predict path; the DNA delta already
+            // includes the -mu term, and c0 is added in op_expert_down.
+        }
     } else {
         experts = cache.slots == nullptr ?
             build_experts(cur, selected_experts, nullptr, true) :
@@ -2977,16 +2992,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(experts, "ffn_moe_post_exp_norm", il);
     }
 
-    if (!dna_moe_predict && !weight_before_ffn) {
+    if ((!dna_moe_predict || dna->params.nodown) && !weight_before_ffn) {
         experts = ggml_mul(ctx0, experts, weights);
         cb(experts, "ffn_moe_weighted", il);
     }
 
     ggml_build_forward_expand(gf, experts);
 
-    // The DNA down op already returns the router-weighted sum with c0 folded in.
-    // It has no expert-slot dimension, so do not run the ordinary slot-view/add path.
-    if (dna_moe_predict) {
+    // The sparse DNA down op already returns the router-weighted sum with c0
+    // folded in. It has no expert-slot dimension, unlike the regular down matmul.
+    if (dna_moe_predict && !dna->params.nodown) {
         cb(experts, "ffn_moe_out", il);
         return experts;
     }

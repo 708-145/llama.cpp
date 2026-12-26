@@ -463,6 +463,8 @@ target_include_directories(test-dna-compare-quants PRIVATE ${PROJECT_SOURCE_DIR}
 llama_build_and_test(test-dna-lifecycle.cpp LABEL "behavior" LINK llama)
 llama_test(test-llama-archs NAME test-dna-context-phase LABEL "behavior" ARGS --dna-phase-test)
 set_tests_properties(test-dna-context-phase PROPERTIES ENVIRONMENT "LLAMA_DNA_CALIB=2")
+llama_test(test-llama-archs NAME test-dna-nodown LABEL "behavior" ARGS --dna-nodown-test)
+set_tests_properties(test-dna-nodown PROPERTIES ENVIRONMENT "LLAMA_DNA_CALIB=2")
 llama_test(test-llama-archs NAME test-measure LABEL "behavior" ARGS --measure-test)
 
 if (NOT LLAMA_USE_SYSTEM_GGML)

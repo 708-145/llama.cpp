@@ -222,6 +222,7 @@ llama_context::llama_context(
     cparams.yarn_beta_slow          = params.yarn_beta_slow   >= 0.0f ? params.yarn_beta_slow   : hparams.yarn_beta_slow;
     cparams.embeddings              = params.embeddings;
     cparams.dna                     = params.dna;
+    cparams.dna_nodown              = params.dna_nodown;
     cparams.dna_pred                = params.dna_pred;
     cparams.measure                 = params.measure;
     cparams.embeddings_input_dev    = false;
@@ -682,6 +683,7 @@ llama_context::llama_context(
             if (cparams.dna_pred) {
                 dna_params.set_pred_from_name(cparams.dna_pred); // CLI --dnapred overrides LLAMA_DNA_PRED
             }
+            dna_params.nodown = cparams.dna_nodown;
             dna_params.measure = cparams.measure;
             dna = std::make_unique<llama_dna>(model, backend_cpu, dna_params);
         }
@@ -5215,6 +5217,7 @@ llama_context_params llama_context_default_params() {
         /*.kv_unified                  =*/ false,
         /*.measure                    =*/ false,
         /*.dna                         =*/ false,
+        /*.dna_nodown                  =*/ false,
         /*.dna_pred                    =*/ nullptr,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,

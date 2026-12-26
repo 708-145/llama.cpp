@@ -434,6 +434,7 @@ extern "C" {
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
         bool measure;     // count processed weights and MoE routing
         bool dna;         // enable Dynamic Neuron Activation (DNA) for dense and MoE FFNs on CPU
+        bool dna_nodown;  // use the regular full down projection in DNA mode
         const char * dna_pred; // DNA neuron-activity predictor: nullptr/"" = IQ4_XS (default), otherwise a ggml type name (e.g. "iq4_xs", "q8_0") selecting that quant as predictor; implies dna when set via CLI --dnapred
 
         // [EXPERIMENTAL]

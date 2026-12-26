@@ -7,6 +7,13 @@ Compute the active neurons' gate/up/down in full precision, and replace silent n
 Compute the down projection only for active neurons (delta form) on the transposed matrix, with blocking and skipping.  
 Use CPU-first design and implementation approach. Use CPU flexibility and SIMD parallelism.  
 
+By default, DNA prepares a sparse transposed down matrix during calibration.
+`--dna --nodown` skips that preparation and instead reconstructs the hidden
+activation vector (active values plus calibrated `mu` for silent neurons) before
+using the ordinary full down-projection matrix. This retains DNA routing for
+gate/up while trading away down-projection skipping. `--nodown` has no effect
+unless `--dna` is enabled.
+
 ## Core principles
 
 1. **Per-neuron bias.** A neuron's gate pre-activation idles at a neuron-specific median (typically 0.7–2.1 std from 0). down_input median is near 0 because the symmetric up projection hides the offset. Bias holds 31–55% of down_input energy — ignoring it is not an option.
@@ -103,8 +110,9 @@ The neuron-activity predictor is a quant type: `--dnapred <ggml-type>` (default
 `iq4_xs`) re-quantizes the dequantized gate rows into that type
 (`ggml_get_type_traits(type)->from_float_ref`) and routes with the native CPU
 `vec_dot` kernel (`get_traits(type)->vec_dot` against `vec_dot_type`-quantized
-activations). The dead zone, `med_est`/`band`, `mu`, `c0`, and the delta down
-projection are unchanged.
+activations). The dead zone, `med_est`/`band`, and `mu` are unchanged. The
+default mode also uses `c0` and the delta down projection; `--nodown` instead
+uses the regular down matrix.
 
 - `--dnapred` implies `--dna`; `LLAMA_DNA_PRED` is the env override, CLI wins.
 - Predictor types need a CPU `vec_dot`, `n_embd % blck_size(type) == 0`, and an
@@ -139,18 +147,22 @@ unsupported features listed below:
   PAR split) or separate `gate_exps`/`up_exps` tensors plus `down_exps`.
   State is keyed by both the `down_exps` tensor and expert index; every expert
   has its own predictor, calibration statistics, `med_est`/`band`/`mu`/`c0`,
-  and IQ3_CXS2 down blocks and scales.
+  and, unless `--nodown` is set, IQ3_CXS2 down blocks and scales.
 - Calibration: the dense MoE path runs in STATS/BIAS phases and
   `op_expert_observe` (x, gate out, up out, selected_experts) records
   only the routed tokens for each expert. A layer keeps using the dense MoE
   path until all its experts have completed calibration; an expert that is
   already calibrated is no longer observed while the other experts finish.
-- Prediction: `op_expert_route` computes per-expert deltas
+- Prediction by default: `op_expert_route` computes per-expert deltas
   `[n_ff, n_expert_used, n_tokens]` for the selected experts, and
   `op_expert_down` returns `y = sum_s w[s]·(D[e_s] @ delta[:,s] + c0[e_s])`.
   The router weights `w` are the already-normalized `weights` from `build_moe_ffn`
   (norm_w / w_scale already applied), so the outer `weights` multiply and
   ordinary expert-slot aggregation are skipped on this path.
+- Prediction with `--nodown`: `op_expert_route` reconstructs each selected
+  expert's hidden activation using `mu` for silent neurons; the regular indexed
+  down matmul and normal router-weighted expert aggregation are used. No sparse
+  down matrix is prepared.
 - Supported MoE activations are SILU, GELU (tanh approximation), and RELU.
 - Rejected (still dense): expert biases/scales, `weight_before_ffn` (LLAMA4),
   MoE-cache paths, `post_exp_norm`, `act_scales`, LoRA, rotated experts,
@@ -169,9 +181,10 @@ unsupported features listed below:
 | batch limit | `LLAMA_DNA_MAX_BATCH` | 32 | larger ubatches use dense FFN |
 | band basis | `LLAMA_DNA_ZMODE` | 0 | 0: per-layer mean, 1: per-neuron std |
 
-Bias handling: `med_est`/`band` are fixed after the stats phase; `mu`/`c0` and
-the IQ3_CXS2 down blocks/scales are fixed after the bias phase. There is no
-re-calibration after PREDICT starts.
+Bias handling: `med_est`/`band` are fixed after the stats phase. In the default
+mode, `mu`/`c0` and the IQ3_CXS2 down blocks/scales are fixed after the bias
+phase. With `--nodown`, the phase still calibrates `mu` but skips `c0` and
+sparse down preparation. There is no re-calibration after PREDICT starts.
 
 ### Perplexity results (Qwen3-0.6B-Q6_K, wikitext-2 test, `-c 512 --chunks 4 -t 8 --fit off`,
 `LLAMA_DNA_MAX_BATCH=512`, `LLAMA_GRAPH_REUSE_DISABLE=1`, `n_calib=256`)
@@ -319,9 +332,8 @@ PPL[8] (144.4914) differs from the earlier 8-chunk dense result above
 Takeaway: at `n_calib` that fits inside the corpus (256 ⇒ 512 calibration tokens,
 predicting on chunks 2–4), DNA **does lose** perplexity vs dense on Gemma
 (+30% at T=0.5, within noise at T=0.1). The loss is the bias-fill approximation
-(`energy(bias) ≈ 1–25%` of `h` at T=0.5), not DNA activation. The MoE bias
-computation (`mu`, `c0`, per-expert IQ3_CXS2 down blocks, weighted
-`op_expert_down`) matches
+(`energy(bias) ≈ 1–25%` of `h` at T=0.5), not DNA activation. The default MoE bias computation (`mu`, `c0`, per-expert IQ3_CXS2 down blocks,
+weighted `op_expert_down`) matches
 `DNA.md` principles 1–4: `c0 = W_down·mu + down_b`,
 `y = c0 + Σ_active (down_s·W_down[:,i])·(h[i] - mu[i])`, with GeGLU/SiLU/GELU_ERF/RELU
 activations honored via `act`.
@@ -344,6 +356,14 @@ When `--dna` is set, the CLI forces the load defaults DNA needs and will error i
 |---|---|---|
 | `--dna` / `LLAMA_ARG_DNA` | off | enable DNA for dense SwiGLU FFNs whose weights are in plain host memory (no biases, no LoRA, no repacked buffers) |
 | `--no-dna` | — | explicitly disable DNA |
+| `--nodown` | off | with DNA, use the regular full down-projection matrix and skip sparse down preparation; ignored when DNA is off |
+
+With `--nodown`, calibration still learns the silent-neuron mean `mu`; the
+prediction router writes `mu` for silent neurons and the computed activation
+for active neurons. Dense FFNs then use the normal down matmul, and supported
+MoE FFNs use the normal indexed down matmul followed by regular router-weighted
+aggregation. This mode avoids building `c0` and the transposed/sparse down
+weights, but performs the full down projection for every neuron.
 
 | tuning variable | default | meaning |
 |---|---|---|
@@ -363,6 +383,9 @@ When `--dna` is set, the CLI forces the load defaults DNA needs and will error i
 # NOTE: the common CLI sets log verbosity to ERROR by default, so you must raise it
 # with -lv 3 (INFO) or -lv 2 (WARN) to see DNA startup and per-turn stats.
 ./llama-cli --dna -m model-f32.gguf -p "hello world" -lv 3
+
+# Keep DNA gate/up routing but use the regular full down projection
+./llama-cli --dna --nodown -m model-f32.gguf -p "hello world" -lv 3
 
 # DNA disabled (default)
 ./llama-cli -m model-f32.gguf -p "hello world"
