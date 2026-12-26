@@ -303,6 +303,95 @@ sparse-down decode cost, at the expense of prompt throughput. These are
 setup-inclusive CLI measurements on one model and CPU; calibration was
 shortened to ensure all DNA states were actually in prediction mode.
 
+#### Ook bottleneck isolation for DNA `--nodown` (2026-12-26)
+
+Platform: Ook, Ryzen 9 5900X, build `3ec5dbb93`, `gemma-4-E2B-it-UD-IQ3_XXS.gguf`
+(`n_embd=1536`, `n_ff=6144` for layers 0-14 and `12288` for layers 15-34; `gate`,
+`up`, and `down` are `iq3_xxs` at 3.06 bpw). All `llama-cli` runs used `-t 4 -c 2048 -b 512 -ub 512 --no-warmup`; DNA runs used `LLAMA_DNA_MAX_BATCH=512`,
+`LLAMA_DNA_CALIB=32`, `LLAMA_DNA_ZMODE=0`, and `LLAMA_GRAPH_REUSE_DISABLE=1`.
+
+1. **500-token prompt, 64 generated tokens** (checking `--no-repack` and `LLAMA_DNA_VERBOSE=1`):
+
+| mode | active % | prompt (t/s) | generation (t/s) |
+|---|---:|---:|---:|
+| `dense` | 100% | 333.6 | 18.2 |
+| `dense --no-repack` | 100% | 333.3 | 18.2 |
+| `dna --nodown` (`iq4_xs`, `T=0.5`) | 44.8% | 190.6 | 14.6 |
+
+With `LLAMA_DNA_VERBOSE=1` (190.0 / 14.5 t/s), `op_route` took 0.44-0.47 ms/token
+on layers 0-14 and 0.69-0.90 ms/token on layers 15-34 (~23 ms/token total across
+35 layers, compared with ~55 ms/token total dense generation time).
+
+2. **1000-token prompt, 64 generated tokens** (predictor quant sweep):
+
+| mode | pred bpw | active % | prompt (t/s) | generation (t/s) |
+|---|---:|---:|---:|---:|
+| `dense` | - | 100% | 339.8 | 17.7 |
+| `dna --nodown` (`iq4_xs`, `T=0.5`) | 4.25 | 39.4% | 197.1 | 14.5 |
+| `dna --nodown` (`iq2_xs`, `T=0.5`) | 2.3125 | 17.0% | 166.4 | 14.5 |
+| `dna --nodown` (`iq1_s`, `T=0.5`) | 1.5625 | 15.4% | 172.6 | 0.0 |
+
+3. **1500-token prompt, 128 generated tokens** (0%-active isolation, `q8_0`, and `MR4`):
+
+| mode | active % | prompt (t/s) | generation (t/s) |
+|---|---:|---:|---:|
+| `dense` | 100% | 337.7 | 17.6 |
+| `dna --nodown` (`iq4_xs`, `T=0.5`) | 14.2% | 193.1 | 17.7 |
+| `dna --nodown` (`iq4_xs`, `T=100.0`, `min_active=0.0`) | 0.0% | 221.1 | 18.6 |
+| `dna --nodown` (`q8_0`, `T=0.5`) | - | 194.1 | 13.3 |
+| `dna --nodown` (`iq4_xs`, `T=0.5`, `LLAMA_DNA_MR4=1`) | 15.6% | 87.3 | 0.0 |
+
+4. **1500-token prompt, 64 generated tokens** (graph reuse and `iq4_nl` / `q4_0`):
+
+| mode | active % | prompt (t/s) | generation (t/s) |
+|---|---:|---:|---:|
+| `dense` (graph reuse on) | 100% | 333.0 | 17.4 |
+| `dense` (`LLAMA_GRAPH_REUSE_DISABLE=1`) | 100% | 337.5 | 17.2 |
+| `dna --nodown` (`iq4_nl`, `T=0.5`) | 18.2% | 184.6 | 14.4 |
+| `dna --nodown` (`q4_0`, `T=0.5`) | 14.8% | 185.9 | 14.4 |
+
+**Root causes:**
+
+- **Prompt prefill is unbatched in `op_route`:** Even at 0.0% active neurons
+  (`T=100.0`, zero `vec_dot_gate` or `vec_dot_up` calls), `dna --nodown` is 34.5%
+  slower than dense on prompt (221.1 vs 337.7 t/s). `op_route` loops token-major
+  (`for t = 0 .. n_tokens - 1`) and calls 1-row `pred_vec_dot` (`nrc = 1`),
+  streaming `pred_q` from memory `n_tokens` times per ubatch, and likewise calls
+  1-row `vec_dot_gate`/`vec_dot_up` token-by-token for active neurons. Dense
+  `ggml_mul_mat` uses `tiled_matmul_dispatch` (`ggml/src/ggml-cpu/tiled/tiled.cpp`),
+  which reuses unpacked weight rows across a tile of tokens.
+- **Default `iq4_xs` predictor is larger than `iq3_xxs` weights:** At 35.4%
+  active, `iq4_xs` (4.25 bpw) + active `gate`/`up` (`2 * 3.06 * 0.354 = 2.17 bpw`)
+  + full `down` (3.06 bpw) reads 9.47 bpw vs dense 9.18 bpw, plus `op_route`
+  overhead.
+- **Smaller IQ predictors are compute-bound in `vec_dot`:** `iq2_xs` (17.0%
+  active) and `iq1_s` (15.4% active) did not improve generation or prompt speed
+  because `ggml_vec_dot_iq2_xs_q8_K` / `iq1_s` spend significant CPU cycles on
+  grid/bit unpacking per row.
+- **Duplicate activation quantization:** `op_route` calls `pred_from_float` and
+  then `from_float_gate` on the same `xr` even when `pred_vdt == vdt_gate`
+  (both `Q8_K`).
+- **`--no-repack` and `LLAMA_GRAPH_REUSE_DISABLE=1` are not the cause:** Neither
+  changed `dense` throughput on `gemma-4-E2B-it-UD-IQ3_XXS.gguf`.
+
+**Proposed fixes:**
+
+1. **Compute the predictor via `ggml_mul_mat` in `build_ffn`:** Store `pred_q` as
+   a `ggml_tensor` (`[n_embd, n_ff]`) and evaluate `g_est = ggml_mul_mat(ctx0, pred_q, cur)`
+   before `op_route` so `n_tokens > 1` uses `tiled_matmul_dispatch` /
+   `llamafile_sgemm`. `op_route` then only thresholds `g_est` and evaluates
+   active `gate`/`up` rows.
+2. **Batch active `gate`/`up` neuron-major for `n_tokens > 1`:** Quantize all
+   `n_tokens` inputs once up front (reusing `xq_pred` when `pred_vdt == vdt_gate`,
+   and `xq_gate` when `vdt_gate == vdt_up`), then loop neuron-major over `i` so
+   each active `gate[i]` and `up[i]` row is loaded once per ubatch across all
+   tokens where neuron `i` is active.
+3. **Use a sub-2-bpw, compute-cheap predictor for generation:** Either evaluate
+   a truncated/top-K input-channel predictor (e.g. 256-512 dims of `n_embd` in
+   `iq4_xs` or `q4_0`, ~0.7-1.4 effective bpw while keeping `ggml_mul_mat` /
+   `vec_dot` compatibility) or a simple SIMD 1-bit/2-bit predictor without grid
+   LUT lookups, and deduplicate `from_float` when `pred_vdt == vdt_gate`.
+
 #### Isolated down-projection measurements (2026-12-25)
 
 Platform: Ook, Ryzen 9 5900X 12-Core/24-thread CPU, Linux, build
