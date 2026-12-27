@@ -163,7 +163,15 @@ In `llm_graph_context::build_moe_ffn`:
 ## Verification and Tuning Plan (on Ook)
 
 1. **Prepare LQ GGUF:**
-   Quantize a `Q4_K_M` or `Q5_K_M` model's source F16/BF16 GGUF (or requantize) to `Q2_K` using `llama-quantize` once offline.
+   Quantize a `Q4_K_M` or `Q5_K_M` model's source F16/BF16 GGUF (or requantize) to `Q2_K` using `llama-quantize` once offline:
+
+   ```sh
+   # requantize an existing (already quantized) Q4_K_M/Q5_K_M GGUF to Q2_K
+   llama-quantize --allow-requantize model-q4_k_m.gguf model-q2_k.gguf Q2_K
+   # or quantize a 16-bit source GGUF directly (no --allow-requantize needed)
+   llama-quantize model-f16.gguf model-q2_k.gguf Q2_K
+   ```
+
 2. **Correctness firewall (`T = 0.0`):**
    Run with `LLAMA_DNA_T=0.0 LLAMA_DNA_CALIB=32` and `--dnp-lq <model_q2_k.gguf>`. Verify 100% active neurons and identical tokens/logits to dense HQ.
 3. **Threshold & quality tuning (`--ub 1` for perplexity, `-n 256` for generation):**
