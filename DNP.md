@@ -5,7 +5,7 @@
 Dynamic Neuron Precision (DNP) replaces DNA's separate predictor pass (`pred_q`) with a two-precision execution scheme backed by two GGUF files:
 
 - **HQ GGUF**: high-quality weights (for example `Q4_K` or `Q5_K`), used for attention, norms, embeddings, active MLP neurons, and (initially) the full `down` projection.
-- **LQ GGUF**: low-quality weights (for example `TQ1_0`), used only for inactive MLP `gate` and `up` neurons.
+- **LQ GGUF**: low-quality weights (for example `TQ1_0` or `Q2_K`, used only for inactive MLP `gate` and `up` neurons.
 
 Per token during generation (`n_tokens == 1`):
 
@@ -20,6 +20,35 @@ Per token during generation (`n_tokens == 1`):
    - Initially uses the regular full HQ `down` matrix (same as `DNA --nodown`).
 
 Because every inactive `gate` neuron is still evaluated in LQ, silent neurons can turn back on when the input changes. This avoids the latching/collapse problem of reusing `active[t-1]` without an `x[t]` signal, while also avoiding DNA's duplicate `pred_q` + `gate` evaluation on active neurons.
+
+## Staging
+
+### Proof
+
+- `n_tokens = 1` generation only
+- Gate and Up projection only
+- use exising quant types
+- use HQ from from regular gguf (expect at least 4bit) and LQ from second gguf. For testing transcode to Q2_K as preparation, not at every inference start. 
+- use as test and tuning vehicle to find sweet spot predictor thresholds ("What's active?")
+
+### Transposed down
+
+- transposed down projection for Q2_K and for IQ4_XS
+- for other types use slow compute path for perplexity comparisons
+- use as test and tuning vehicle to find sweet spot overall quality over speed pareto frontier
+
+### Q2_K LUT
+
+- LUT based implementation for Q2_K and transposed Q2_K
+- LUT based implementation for IQ4_XS and transposed IQ4_XS
+- measure speedup over regular code
+
+### Prefill and `n_tokens > 1` validation
+
+- neuron-major LUT based codepath for validation and prefill for Q2_K and for IQ4_XS
+- needs activation prediction and correction
+- measure validation and prefill speedup
+
 
 ---
 
