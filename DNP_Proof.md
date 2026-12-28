@@ -22,9 +22,17 @@ but differ in *when* a neuron decision is trusted:
   `op_expert_route` without LQ). Nothing is routed until calibration
   finishes; before that the dense HQ path runs with observers.
 - **DNP-only** (`--dnp-lq`, **no** `--dna`): there is **no calibration
-  phase**. Layers start in `PREDICT` at token 0 with a **safe default**
-  (`med_est = 0`, `band = 0`, `active_prev = 1` → every neuron HQ, i.e.
-  bit-identical to dense HQ). A per-neuron Welford accumulator over the LQ
+  phase**. Prediction **always starts with HQ**: every neuron starts
+  HQ-active (`active_prev = 1`, inactive-run counter 0) and only flips to
+  LQ state after its LQ estimate has been inactive
+  (`|g~ - med_est| < band`) for `LLAMA_DNP_WAIT` **consecutive** tokens
+  (env `LLAMA_DNP_WAIT`, default 1). While a neuron is still in its
+  HQ-first window it stays HQ for both `gate` (this token) and `up`, and
+  its Welford sums keep accumulating. Only once it has latched inactive
+  does it use LQ `gate`/`up`; a single active token resets the run counter
+  and returns it to HQ immediately. Before the first online refinement
+  (`med_est = 0`, `band = 0`) nothing can latch, so the run starts
+  bit-identical to dense HQ. A per-neuron Welford accumulator over the LQ
   gate estimate `g~` is maintained on every routed token, and `update()`
   refines `med_est`/`band` at milestone routed-token counts
   (8, 32, 128, 512, 2048) using the **safe threshold `LLAMA_DNP_T`**
@@ -66,6 +74,7 @@ gates: DNP-only routes from token 0, DNA/combined only in `PREDICT`.
 - `--dnp-lq <PATH>` loads the LQ GGUF with mmap and no repacking. **Without** `--dna` this is DNP-only mode; **with** `--dna` it is combined DNA+DNP (calibrate first, then route). See [Modes](#modes-dna-only-dnp-only-dnadnp).
 - DNP (both modes) automatically uses the full HQ down projection and limits routing to single-token batches. In combined mode calibration still observes the normal dense HQ path; in DNP-only mode there is no calibration — layers route from token 0 with the safe threshold and refine it online.
 - `LLAMA_DNP_T` (default `2.0`) is the DNP-only safe threshold; it is refined online from observed LQ gate estimates (see Modes).
+- `LLAMA_DNP_WAIT` (default `1`) is the DNP-only HQ-first latch: consecutive inactive tokens a neuron must show before flipping HQ → LQ. `1` = latch on the first inactive token (this token still uses HQ `gate`, LQ `up`); larger values keep borderline neurons in HQ longer.
 - `LLAMA_DNP_SKIP_UP_LQ=1` (combined mode only) substitutes the calibrated `mu[i]` for inactive LQ up projections; the default (`0`) computes LQ up for every inactive neuron. Ignored in DNP-only mode (no `mu` exists).
 - LQ layer tensors are paired by layer and shape. Unsupported or non-host tensors are logged and use the ordinary dense FFN fallback.
 
@@ -82,7 +91,7 @@ Why: `llama_dna` already implements dense FFN eligibility checks, affine bias/sc
 1. Quantize input `x` once per unique `vec_dot_type` needed by `gate_hq`, `gate_lq`, `up_hq`, `up_lq`. (When HQ is `Q4_K`/`Q5_K` and LQ is `Q2_K`, all four use `GGML_TYPE_Q8_K`, so `x` is quantized **once**.)
 2. For each neuron `i` in `[0, n_ff)`:
    - **Gate:** DNP-only: if `active_prev[i] == 1`, compute `g = dot(gate_hq[i], x)`; else compute `g = dot(gate_lq[i], x)`. Combined DNA+DNP: **always** `g = dot(gate_lq[i], x)` — HQ gate rows are never touched (inactive ⇒ skip LQ too, never HQ). Apply `gate_b[i]` and `gate_s`.
-   - **Route:** `is_active = fabsf(g - med_est[i]) >= band[i]`. Store `active_prev[i] = is_active ? 1 : 0`.
+   - **Route:** Combined: `is_active = fabsf(g - med_est[i]) >= band[i]`. DNP-only (HQ-first latch): compute the LQ estimate `ge` (from `g` if gate was LQ, else one extra LQ gate dot), bump the consecutive-inactive counter on `|ge - med_est[i]| < band[i]` (reset on active), and `is_active = !(latched-inactive)`, where latched means `!was_active || run >= LLAMA_DNP_WAIT`. Store `active_prev[i] = is_active ? 1 : 0`.
    - **Up:** If `is_active`, compute `u = dot(up_hq[i], x)`; else compute `u = dot(up_lq[i], x)` (or skip `up_lq` and output `mu[i]` when `skip_up_lq` is enabled, combined mode only). Apply `up_b[i]` and `up_s`.
    - **Output:** `out[i] = llama_dna_act(act, g) * u` (or `mu[i]` when `!is_active && skip_up_lq`).
 3. Feed `out` into the regular HQ `down` projection in `build_ffn`.
@@ -187,7 +196,9 @@ At the top of `op_route` (and in `op_expert_route` when `L->is_dnp` is true):
      - If `gate_hq` (DNP-only): `L.vec_dot_gate((int) L.n_embd, &g, 0, grow_hq, 0, xq_gate_hq, 0, 1);`
      - Else: `L.vec_dot_gate_lq((int) L.n_embd, &g, 0, grow_lq, 0, xq_gate_lq, 0, 1);` — in combined mode this is *always* taken: HQ gate rows are never touched, inactive neurons skip LQ but never HQ.
      - Apply `L.gate_b` and `L.gate_s`.
-  3. Compute `const bool is_active = fabsf(g - L.med_est[i]) >= L.band[i];`
+  3. Compute `is_active`:
+     - Combined: `const bool is_active = fabsf(g - L.med_est[i]) >= L.band[i];`
+     - DNP-only (HQ-first latch): compute the LQ estimate `ge` (reuse `g` if the gate was LQ, else one extra `gate_lq` dot — this `ge` also feeds the Welford sums), update the consecutive-inactive counter (`llama_dna_inactive_run_touch`), and `is_active = !( !was_active || run >= L.params->dnp_wait )`. Until latched, the neuron stays HQ for `gate` (this token) and `up` (below).
   4. `L.active_prev[i] = is_active ? 1 : 0;`
   5. If `!is_active && L.params->dnp_skip_up_lq`:
      - `out[i] = L.mu[i];`

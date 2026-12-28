@@ -112,6 +112,10 @@ struct llama_dna_layer {
     uint32_t dnp_refine_n = 0;   // routed tokens accounted for in the Welford sums
     uint32_t n_tok_at_refine = 0; // last milestone token count at which we refined
     std::vector<double> w_sum, w_sum2;
+    // DNP-only HQ-first latch: consecutive tokens with |ge - med| < band
+    // before a neuron flips HQ -> LQ (0 = already latched/inactive,
+    // >= dnp_wait = latched). Reset to 0 on the first active token.
+    std::vector<uint16_t> dnp_inactive_run;
 
     // calibrated
     std::vector<float>       med_est; // [n_ff] per-neuron bias proxy in estimator units
@@ -447,6 +451,21 @@ static size_t llama_dna_pred_bytes(const llama_dna_layer & L) {
     return L.pred_q.size();
 }
 
+// DNP-only HQ-first latch helper: the LQ gate estimate ge for neuron i
+// (affine terms applied). Threads own disjoint neuron ranges.
+static inline void llama_dna_inactive_run_touch(llama_dna_layer & L, int64_t i, float ge) {
+    if (L.dnp_inactive_run.empty()) {
+        return;
+    }
+    const bool inactive = fabsf(ge - L.med_est[(size_t) i]) < L.band[(size_t) i];
+    uint16_t & run = L.dnp_inactive_run[(size_t) i];
+    if (inactive) {
+        run = run < 0xFFFF ? (uint16_t) (run + 1) : run;
+    } else {
+        run = 0;
+    }
+}
+
 // DNP-only: recompute med_est/band from the Welford sums collected so far.
 // med = running mean of g~; band = dnp_safe_T * mean|g| (zmode 0) or
 // dnp_safe_T * sd[i] (zmode 1). Small floor keeps dead neurons in bounds.
@@ -736,6 +755,7 @@ llama_dna_params llama_dna_params::from_env() {
     p.verbose    = llama_dna_env_int  ("LLAMA_DNA_VERBOSE",    p.verbose);
     p.dnp_skip_up_lq = llama_dna_env_int("LLAMA_DNP_SKIP_UP_LQ", p.dnp_skip_up_lq ? 1 : 0) != 0;
     p.dnp_safe_T   = llama_dna_env_float("LLAMA_DNP_T",          p.dnp_safe_T);
+    { const int w = llama_dna_env_int("LLAMA_DNP_WAIT", (int) p.dnp_wait); p.dnp_wait = w > 0 ? (uint32_t) w : 1; }
     if (const char * v = getenv("LLAMA_DNA_PRED"); v && *v) {
         p.set_pred_from_name(v);
     }
@@ -787,8 +807,8 @@ llama_dna::llama_dna(const llama_model & model, ggml_backend_t backend_cpu, cons
     fast = g_x86_fast;
 #endif
     if (params.dnp_only) {
-        LLAMA_LOG_ERROR("%s: DNP-only enabled: LQ model, safe T = %.2f (refined online), max_batch = %d, skip_up_lq = %d, simd = %d\n",
-                __func__, params.dnp_safe_T,
+        LLAMA_LOG_ERROR("%s: DNP-only enabled: LQ model, safe T = %.2f (refined online), HQ-first latch wait = %u, max_batch = %d, skip_up_lq = %d, simd = %d\n",
+                __func__, params.dnp_safe_T, params.dnp_wait,
                 params.max_batch, params.dnp_skip_up_lq, fast);
     } else if (params.has_dnp_lq) {
         LLAMA_LOG_ERROR("%s: DNA+DNP enabled: calibrate first, then route inactive neurons to LQ, T = %.2f, calib = %u tokens/phase, min_active = %.1f%%, zmode = %d, max_batch = %d, skip_up_lq = %d, simd = %d\n",
@@ -839,6 +859,7 @@ void llama_dna_init_layer_traits(llama_dna * self, llama_dna_layer & L) {
         L.med_est.assign(L.n_ff, 0.0f);
         L.band   .assign(L.n_ff, 0.0f);
         L.active_prev.assign(L.n_ff, 1);
+        L.dnp_inactive_run.assign(L.n_ff, 0); // HQ-first: latch only after dnp_wait inactive tokens
     }
 }
 
@@ -1661,12 +1682,16 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
             }
             g *= L.gate_s;
 
+            // HQ-first latch (DNP-only): a neuron that is still HQ-active
+            // but whose LQ estimate is inactive only flips to LQ state
+            // after dnp_wait consecutive inactive tokens; until then it
+            // stays HQ for both gate (this token) and up (below), and its
+            // Welford sums keep accumulating. Combined mode is unchanged:
+            // gate is always the LQ estimate, is_active from g directly.
+            bool is_active;
             if (L.params->dnp_only) {
-                // online Welford accumulation of the LQ gate estimate g~,
-                // used by update() to refine med_est/band. Threads own
-                // disjoint neuron ranges, matching active_prev.
                 float ge = g;
-                if (was_active) {
+                if (gate_hq) {
                     ge = 0.0f;
                     L.vec_dot_gate_lq((int) L.n_embd, &ge, 0, llama_dna_lq_row(L, true, i), 0,
                                       (const char *) xq_gate_lq, 0, 1);
@@ -1675,11 +1700,16 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
                     }
                     ge *= L.gate_s;
                 }
+                llama_dna_inactive_run_touch(L, i, ge);
                 L.w_sum[(size_t) i]  += (double) ge;
                 L.w_sum2[(size_t) i] += (double) ge * (double) ge;
+                const bool latched_lq = !was_active ||
+                    (L.dnp_inactive_run[(size_t) i] >= L.params->dnp_wait &&
+                     L.dnp_inactive_run[(size_t) i] > 0);
+                is_active = !latched_lq;
+            } else {
+                is_active = fabsf(g - L.med_est[(size_t) i]) >= L.band[(size_t) i];
             }
-
-            const bool is_active = fabsf(g - L.med_est[(size_t) i]) >= L.band[(size_t) i];
             L.active_prev[(size_t) i] = is_active ? 1 : 0;
             if (!is_active && L.params->dnp_skip_up_lq) {
                 out[i] = L.mu[(size_t) i];
@@ -2081,9 +2111,10 @@ void llama_dna::op_expert_route(ggml_tensor * dst, int ith, int nth, void * user
                         g += L->gate_b[(size_t) i];
                     }
                     g *= L->gate_s;
+                    bool is_active; // HQ-first latch, see op_route
                     if (L->params->dnp_only) {
                         float ge = g;
-                        if (was_active) {
+                        if (gate_hq) {
                             ge = 0.0f;
                             L->vec_dot_gate_lq((int) L->n_embd, &ge, 0, llama_dna_lq_row(*L, true, i), 0,
                                                (const char *) xq_gate_lq, 0, 1);
@@ -2092,10 +2123,16 @@ void llama_dna::op_expert_route(ggml_tensor * dst, int ith, int nth, void * user
                             }
                             ge *= L->gate_s;
                         }
+                        llama_dna_inactive_run_touch(*L, i, ge);
                         L->w_sum[(size_t) i]  += (double) ge;
                         L->w_sum2[(size_t) i] += (double) ge * (double) ge;
+                        const bool latched_lq = !was_active ||
+                            (L->dnp_inactive_run[(size_t) i] >= L->params->dnp_wait &&
+                             L->dnp_inactive_run[(size_t) i] > 0);
+                        is_active = !latched_lq;
+                    } else {
+                        is_active = fabsf(g - L->med_est[(size_t) i]) >= L->band[(size_t) i];
                     }
-                    const bool is_active = fabsf(g - L->med_est[(size_t) i]) >= L->band[(size_t) i];
                     L->active_prev[(size_t) i] = is_active ? 1 : 0;
                     if (!is_active && L->params->dnp_skip_up_lq) {
                         out[i] = L->mu[(size_t) i];

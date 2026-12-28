@@ -9,15 +9,15 @@ Dynamic Neuron Precision (DNP) replaces DNA's separate predictor pass (`pred_q`)
 
 DNP comes in two flavours (see [DNP_Proof.md](DNP_Proof.md) §Modes for the full spec):
 
-- **DNP-only** (`--dnp-lq`, no `--dna`): no calibration phase. Layers route from token 0 with a safe threshold (`LLAMA_DNP_T`, default 2.0) that is refined online from observed LQ gate estimates. The safe default (`med = 0`, `band = 0`) evaluates everything in HQ, so the run starts bit-identical to dense HQ.
+- **DNP-only** (`--dnp-lq`, no `--dna`): no calibration phase. Prediction **always starts with HQ**: every neuron starts HQ-active and only flips to LQ state after its LQ estimate has been inactive for `LLAMA_DNP_WAIT` consecutive tokens (default 1). Routing uses a safe threshold (`LLAMA_DNP_T`, default 2.0) that is refined online from observed LQ gate estimates. The safe default (`med = 0`, `band = 0`) evaluates everything in HQ, so the run starts bit-identical to dense HQ.
 - **DNA+DNP combined** (`--dna --dnp-lq`): DNA calibrates first (dense HQ + observers), then DNA's activity decision selects precision instead of skipping — with one hard rule: **inactive neurons skip LQ but never touch HQ weights**.
 
 Per token during generation (`n_tokens == 1`), DNP-only:
 
 1. **Gate (`100%` of neurons, evaluated once):**
-   - Neurons in `active[t-1]` are evaluated with HQ `gate` weights.
+   - Neurons in `active[t-1]` are evaluated with HQ `gate` weights (prediction always starts HQ: all neurons start active).
    - Neurons not in `active[t-1]` are evaluated with LQ `gate` weights.
-   - Update `active[t]` from the resulting gate vector using the dead-zone rule (`|g[i] - med[i]| >= band[i]`).
+   - Update `active[t]` from the resulting gate vector using the dead-zone rule (`|g[i] - med[i]| >= band[i]`), with the HQ-first latch: a neuron flips to LQ state only after `LLAMA_DNP_WAIT` consecutive inactive tokens (default 1); while latching it stays HQ.
 2. **Up:**
    - Neurons in `active[t]` are evaluated with HQ `up` weights.
    - Inactive neurons are evaluated with LQ `up` weights.
