@@ -2753,8 +2753,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // DNA calibration: when the MoE is not yet in PREDICT, the dense MoE path runs
     // and op_expert_observe records the gate/up for the routed experts.
     // In PREDICT the dense MoE path is replaced below; the observer is not added.
-    const bool dna_moe_predict = dna_moe && llama_dna::moe_is_predict(dna_moe);
-    const bool dna_moe_calib = dna_moe && !dna_moe_predict;
+    const bool dna_moe_ready = dna_moe && llama_dna::moe_is_predict(dna_moe);
+    const bool dna_moe_predict = dna_moe_ready &&
+        (!dna->params.model_lq || n_tokens <= dna->params.max_batch);
+    const bool dna_moe_calib = dna_moe && !dna_moe_ready;
     ggml_tensor * dna_moe_x = nullptr;
     if (dna_moe_calib) {
         dna_moe_x = ggml_reshape_2d(ctx0, cur, n_embd, n_tokens);

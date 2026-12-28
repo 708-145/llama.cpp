@@ -81,6 +81,7 @@ enum llama_dna_act {
 };
 
 struct llama_dna_params {
+    const llama_model * model_lq = nullptr;
     float    thresh     = 0.5f;  // dead zone half-width, in units of mean |g~| or per-neuron std (see zmode)
     uint32_t n_calib    = 256;   // calibration tokens per phase (calibration runs on the first tokens of inference)
     float    min_active = 0.02f; // floor on the active fraction per layer
@@ -89,10 +90,11 @@ struct llama_dna_params {
     int      verbose    = 0;
     bool     measure    = false;
     bool     nodown     = false; // use regular full down matmul; skip sparse down preparation
+    bool     dnp_skip_up_lq = false;
     enum llama_dna_pred_kind pred_kind = LLAMA_DNA_PRED_QUANT;
     enum ggml_type           pred_type = GGML_TYPE_IQ4_XS; // quant predictor type
 
-    // env: LLAMA_DNA_T, LLAMA_DNA_CALIB, LLAMA_DNA_MIN_ACTIVE, LLAMA_DNA_ZMODE, LLAMA_DNA_MAX_BATCH, LLAMA_DNA_VERBOSE, LLAMA_DNA_PRED
+    // env: LLAMA_DNA_T, LLAMA_DNA_CALIB, LLAMA_DNA_MIN_ACTIVE, LLAMA_DNA_ZMODE, LLAMA_DNA_MAX_BATCH, LLAMA_DNA_VERBOSE, LLAMA_DNA_PRED, LLAMA_DNP_SKIP_UP_LQ
     static llama_dna_params from_env();
 
     // select the predictor by name (ggml type name); throws std::runtime_error on unknown names

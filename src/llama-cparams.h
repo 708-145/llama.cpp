@@ -59,6 +59,7 @@ struct llama_cparams {
     bool dna_nodown;
     bool measure;
     const char * dna_pred;   // DNA predictor name (nullptr/"xor" = xor, else ggml type name); see llama_context_params::dna_pred
+    const char * dnp_lq;
     bool warmup = false;     // TODO: remove [TAG_LLAMA_GRAPH_NO_WARMUP]
     bool op_offload;
     bool kv_unified;

@@ -11,6 +11,13 @@ This document specifies Stage 1 (`Proof`) of Dynamic Neuron Precision (DNP) from
 - **Existing quant types only:** No new `ggml` quant types or LUT kernels. Test with HQ = `Q4_K` / `Q5_K` (or `Q4_K_M` / `Q5_K_M`) and LQ = `Q2_K` (transcoded offline as preparation, not at inference startup).
 - **CPU host memory only:** Both HQ and LQ `gate`/`up` tensors must be readable host buffers (`CPU` or `CPU_Mapped`, no repacked extra buffers).
 
+## Implemented Interface
+
+- `--dnp-lq <PATH>` loads the LQ GGUF with mmap and no repacking, and enables DNA automatically.
+- DNP automatically uses the full HQ down projection and limits prediction to single-token batches. Calibration still observes the normal dense HQ path.
+- `LLAMA_DNP_SKIP_UP_LQ=1` substitutes the calibrated `mu[i]` for inactive LQ up projections; the default (`0`) computes LQ up for every inactive neuron.
+- LQ layer tensors are paired by layer and shape. Unsupported or non-host tensors are logged and use the ordinary dense FFN fallback.
+
 ---
 
 ## Architecture: Extending `llama_dna`
@@ -161,6 +168,12 @@ In `llm_graph_context::build_moe_ffn`:
 ---
 
 ## Verification and Tuning Plan (on Ook)
+
+The regression tests `test-dnp-proof` and `test-dnp-skip-up-lq` exercise dense and MoE prediction, host GGUF pairing, full down projection counts, and both inactive-up behaviors. They use short calibration and synthetic F32 HQ/LQ GGUFs:
+
+```sh
+ctest --test-dir build -R '^test-dnp-(proof|skip-up-lq)$' --output-on-failure
+```
 
 1. **Prepare LQ GGUF:**
    Quantize a `Q4_K_M` or `Q5_K_M` model's source F16/BF16 GGUF (or requantize) to `Q2_K` using `llama-quantize` once offline:

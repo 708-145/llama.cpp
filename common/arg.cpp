@@ -2575,6 +2575,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_DNAPRED"));
     add_opt(common_arg(
+        {"--dnp-lq"}, "PATH",
+        "low-quality GGUF for Dynamic Neuron Precision; enables --dna and requires mmap/no-repack",
+        [](common_params & params, const std::string & value) {
+            params.dnp_lq = value;
+            params.dna = true;
+        }
+    ).set_env("LLAMA_ARG_DNP_LQ"));
+    add_opt(common_arg(
         {"--no-host"},
         "bypass host buffer allowing extra buffers to be used",
         [](common_params & params) {

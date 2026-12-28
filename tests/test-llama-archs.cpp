@@ -1268,6 +1268,123 @@ static int test_dna_context_phase_transition(const size_t seed, const float stde
     return 0;
 }
 
+static int test_dnp_proof(const size_t seed, const float stdev) {
+    const bool skip_up_lq = getenv("LLAMA_DNP_SKIP_UP_LQ") &&
+        strcmp(getenv("LLAMA_DNP_SKIP_UP_LQ"), "0") != 0;
+
+    const auto test_model = [&](const llm_arch arch, bool moe) {
+        gguf_context_ptr hq_gguf = get_gguf_ctx(arch, moe);
+        llama_model_ptr hq_model = get_model(hq_gguf.get(), nullptr, seed, stdev, {});
+        gguf_context_ptr lq_gguf = get_gguf_ctx(arch, moe);
+        llama_model_ptr lq_model = get_model(lq_gguf.get(), nullptr, seed + 1, stdev, {});
+
+        const std::string lq_path = get_tmp_gguf_path();
+        struct temp_file {
+            std::string path;
+            ~temp_file() {
+                std::error_code ec;
+                std::filesystem::remove(path, ec);
+            }
+        } cleanup{ lq_path };
+        llama_model_save_to_file(lq_model.get(), lq_path.c_str());
+        if (!std::filesystem::exists(lq_path) || std::filesystem::file_size(lq_path) == 0) {
+            throw std::runtime_error("failed to save the synthetic DNP LQ model");
+        }
+
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx = 0;
+        cparams.n_threads = 2;
+        cparams.n_threads_batch = 2;
+        cparams.n_ubatch = 2;
+        cparams.dna = true;
+        cparams.dnp_lq = lq_path.c_str();
+        cparams.measure = true;
+        llama_context_ptr ctx(llama_init_from_model(hq_model.get(), cparams));
+        if (!ctx) {
+            throw std::runtime_error("failed to create DNP proof context");
+        }
+
+        const auto * dna = static_cast<const llama_dna *>(llama_get_dna(ctx.get()));
+        if (!dna || !dna->params.model_lq || !dna->params.nodown ||
+            dna->params.max_batch != 1 || dna->params.dnp_skip_up_lq != skip_up_lq) {
+            throw std::runtime_error("DNP parameters did not reach the DNA runtime");
+        }
+
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(hq_model.get()));
+        const std::vector<llama_token> tokens = get_tokens(240, n_vocab, seed);
+        uint32_t pos = 0;
+        const auto decode = [&](uint32_t n_tokens) {
+            common_batch batch(ctx.get());
+            for (uint32_t i = 0; i < n_tokens; ++i) {
+                batch.add(tokens[pos], pos, 0, i + 1 == n_tokens);
+                ++pos;
+            }
+            if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                throw std::runtime_error("DNP proof decode failed");
+            }
+        };
+
+        decode(2);
+        llama_dna_stats state = dna->get_stats();
+        for (uint32_t i = 0; i < 220 && state.n_layers_on > 0 &&
+                state.n_phase_predict < state.n_layers_on; ++i) {
+            decode(1);
+            state = dna->get_stats();
+        }
+        if (state.n_layers_on == 0 || state.n_phase_predict != state.n_layers_on) {
+            throw std::runtime_error("DNP did not finish calibration for all eligible states");
+        }
+
+        decode(2);
+        state = dna->get_stats();
+        if (state.n_phase_predict != state.n_layers_on) {
+            throw std::runtime_error("DNP multi-token fallback changed calibrated state");
+        }
+
+        llama_measure_reset_response(ctx.get());
+        decode(1);
+        const llama_measure_stats measured = llama_measure_get_stats(ctx.get());
+        if (measured.mlp_gate == 0 || measured.mlp_up == 0 || measured.mlp_down == 0) {
+            throw std::runtime_error("DNP prediction did not execute gate, up, and full down projections");
+        }
+        uint64_t router_gate = 0;
+        if (moe) {
+            for (const auto & layer : hq_model->layers) {
+                if (layer.ffn_gate_inp) {
+                    router_gate += (uint64_t) layer.ffn_gate_inp->ne[0] * (uint64_t) layer.ffn_gate_inp->ne[1];
+                }
+            }
+        }
+        if (measured.mlp_gate < router_gate) {
+            throw std::runtime_error("DNP measurement omitted MoE router gate work");
+        }
+        const uint64_t routed_gate = measured.mlp_gate - router_gate;
+        if (skip_up_lq ? measured.mlp_up >= routed_gate : measured.mlp_up != routed_gate) {
+            throw std::runtime_error("DNP inactive-up option produced unexpected matmul counts (gate=" +
+                    std::to_string(measured.mlp_gate) + ", router=" + std::to_string(router_gate) +
+                    ", up=" + std::to_string(measured.mlp_up) + ")");
+        }
+        if (!moe) {
+            uint64_t expected_gate = 0;
+            uint64_t expected_down = 0;
+            for (const auto & layer : hq_model->layers) {
+                if (layer.ffn_gate && layer.ffn_down) {
+                    expected_gate += (uint64_t) layer.ffn_gate->ne[0] * (uint64_t) layer.ffn_gate->ne[1];
+                    expected_down += (uint64_t) layer.ffn_down->ne[0] * (uint64_t) layer.ffn_down->ne[1];
+                }
+            }
+            if (measured.mlp_gate != expected_gate || measured.mlp_down != expected_down) {
+                throw std::runtime_error("DNP dense route did not count full gate/down projections");
+            }
+        }
+    };
+
+    test_model(LLM_ARCH_LLAMA, false);
+    test_model(LLM_ARCH_QWEN3MOE, true);
+    std::printf("DNP proof test passed%s\n", skip_up_lq ? " with inactive LQ up skipped" : "");
+    return 0;
+}
+
 static void test_measure_model(
         const llm_arch arch, const bool moe, const size_t seed, const float stdev) {
     gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe);
@@ -2470,6 +2587,7 @@ int main(int argc, char ** argv) {
     bool kv_shift = false;
     bool dna_phase_test = false;
     bool dna_nodown_test = false;
+    bool dnp_proof_test = false;
     bool measure_test = false;
 
     int verbosity = LOG_LEVEL_ERROR;
@@ -2554,6 +2672,8 @@ int main(int argc, char ** argv) {
             dna_phase_test = true;
         } else if (strcmp(argv[i], "--dna-nodown-test") == 0) {
             dna_nodown_test = true;
+        } else if (strcmp(argv[i], "--dnp-proof-test") == 0) {
+            dnp_proof_test = true;
         } else if (strcmp(argv[i], "--measure-test") == 0) {
             measure_test = true;
         } else {
@@ -2582,6 +2702,9 @@ int main(int argc, char ** argv) {
         }
         if (dna_nodown_test) {
             return test_dna_context_phase_transition(seed, stdev, true);
+        }
+        if (dnp_proof_test) {
+            return test_dnp_proof(seed, stdev);
         }
         if (measure_test) {
             return test_measure(seed, stdev);

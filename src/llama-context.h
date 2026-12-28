@@ -381,6 +381,7 @@ private:
     llama_memory_params params_mem = {}; // kept to recreate the memory if auto flash attention resolves to disabled
     llama_moe_cache_ptr moe_cache;
 
+    std::unique_ptr<llama_model, decltype(&llama_model_free)> model_lq{nullptr, llama_model_free};
     std::unique_ptr<llama_dna> dna; // cparams.dna
 
     llama_measure_stats measurement{};

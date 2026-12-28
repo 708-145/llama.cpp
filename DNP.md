@@ -5,7 +5,7 @@
 Dynamic Neuron Precision (DNP) replaces DNA's separate predictor pass (`pred_q`) with a two-precision execution scheme backed by two GGUF files:
 
 - **HQ GGUF**: high-quality weights (for example `Q4_K` or `Q5_K`), used for attention, norms, embeddings, active MLP neurons, and (initially) the full `down` projection.
-- **LQ GGUF**: low-quality weights (for example `TQ1_0` or `Q2_K`, used only for inactive MLP `gate` and `up` neurons.
+- **LQ GGUF**: low-quality weights (for example `TQ1_0` or `Q2_K`), used only for inactive MLP `gate` and `up` neurons.
 
 Per token during generation (`n_tokens == 1`):
 
@@ -27,8 +27,9 @@ Because every inactive `gate` neuron is still evaluated in LQ, silent neurons ca
 
 - `n_tokens = 1` generation only
 - Gate and Up projection only
-- use exising quant types
-- use HQ from from regular gguf (expect at least 4bit) and LQ from second gguf. For testing transcode to Q2_K as preparation, not at every inference start. 
+- Use existing quant types.
+- Use HQ from the regular GGUF (expect at least 4-bit) and LQ from a second GGUF. Prepare the LQ GGUF by transcoding to `Q2_K`; do not transcode at inference startup.
+- The initial implementation is specified in [DNP_Proof.md](DNP_Proof.md) and selected with `--dnp-lq <PATH>`.
 - use as test and tuning vehicle to find sweet spot predictor thresholds ("What's active?")
 
 ### Transposed down
@@ -106,9 +107,9 @@ MLP weight bytes read per token at `35%` active (with HQ `down`):
 
 ## Implementation Plan
 
-1. **Dual-GGUF loading and tensor pairing:**
-   - Add a CLI flag (for example `--dnp-lq <model_lq.gguf>`) to load the LQ GGUF alongside the primary HQ model.
-   - Match `ffn_gate` and `ffn_up` tensors per layer (and per expert for MoE) by tensor name and shape, verifying host readability (`CPU` / `CPU_Mapped`) and compatible `vec_dot_type` (both `Q8_K`).
+1. **Dual-GGUF loading and tensor pairing (Stage 1 implemented):**
+   - `--dnp-lq <model_lq.gguf>` loads the LQ GGUF alongside the primary HQ model.
+   - Pair `ffn_gate` and `ffn_up` tensors by layer and shape (including per-expert and merged MoE layouts), requiring readable host buffers and supported CPU dot-product traits.
 2. **Calibration and state:**
    - Reuse DNA's calibration phases to learn per-neuron `med` and `band` on `gate_LQ` (and `mu` if optional `up` skipping is enabled).
    - Maintain an `active_prev` bitmask (`[n_ff]`) per layer/expert, initialized to all-active or updated after each token.

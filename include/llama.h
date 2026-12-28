@@ -436,6 +436,7 @@ extern "C" {
         bool dna;         // enable Dynamic Neuron Activation (DNA) for dense and MoE FFNs on CPU
         bool dna_nodown;  // use the regular full down projection in DNA mode
         const char * dna_pred; // DNA neuron-activity predictor: nullptr/"" = IQ4_XS (default), otherwise a ggml type name (e.g. "iq4_xs", "q8_0") selecting that quant as predictor; implies dna when set via CLI --dnapred
+        const char * dnp_lq; // optional low-quality GGUF for Dynamic Neuron Precision; enables DNA
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)

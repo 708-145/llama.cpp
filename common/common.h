@@ -524,6 +524,7 @@ struct common_params {
     bool                dna        = false;               // enable Dynamic Neuron Activation (DNA); forces mmap + no-repack
     bool                dna_nodown = false;               // use the regular full down projection in DNA mode
     std::string         dna_pred;                         // DNA predictor: "" = iq4_xs (default), otherwise a ggml type name; implies dna
+    std::string         dnp_lq;                           // low-quality GGUF for Dynamic Neuron Precision; implies dna
     bool                repack_explicit = false;          // set by --repack/-nr parsing (detected there); --dna + explicit --repack is a hard error
 
     enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch

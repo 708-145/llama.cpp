@@ -221,9 +221,10 @@ llama_context::llama_context(
     cparams.yarn_beta_fast          = params.yarn_beta_fast   >= 0.0f ? params.yarn_beta_fast   : hparams.yarn_beta_fast;
     cparams.yarn_beta_slow          = params.yarn_beta_slow   >= 0.0f ? params.yarn_beta_slow   : hparams.yarn_beta_slow;
     cparams.embeddings              = params.embeddings;
-    cparams.dna                     = params.dna;
+    cparams.dna                     = params.dna || (params.dnp_lq && *params.dnp_lq);
     cparams.dna_nodown              = params.dna_nodown;
     cparams.dna_pred                = params.dna_pred;
+    cparams.dnp_lq                  = params.dnp_lq;
     cparams.measure                 = params.measure;
     cparams.embeddings_input_dev    = false;
     cparams.embeddings_nextn        = false;
@@ -675,6 +676,21 @@ llama_context::llama_context(
         }
 
         if (cparams.dna) {
+            if (cparams.dnp_lq && *cparams.dnp_lq && !model.no_alloc()) {
+                llama_model_params lq_params = llama_model_default_params();
+                lq_params.n_gpu_layers = 0;
+                lq_params.load_mode = LLAMA_LOAD_MODE_MMAP;
+                lq_params.use_extra_bufts = false;
+                lq_params.no_alloc = false;
+                lq_params.dna = true;
+                model_lq.reset(llama_model_load_from_file(cparams.dnp_lq, lq_params));
+                if (!model_lq) {
+                    throw std::runtime_error(std::string("DNP: failed to load LQ model: ") + cparams.dnp_lq);
+                }
+                if (model_lq->arch != model.arch || model_lq->layers.size() != model.layers.size()) {
+                    throw std::runtime_error("DNP: LQ model architecture or layer count does not match HQ model");
+                }
+            }
             // Note: model.no_alloc() is not a valid gate here. --fit (default on) runs a
             // no_alloc probe load internally, but the real inference model is loaded with
             // no_alloc=false. Per-layer weight readability is already enforced by
@@ -685,6 +701,11 @@ llama_context::llama_context(
             }
             dna_params.nodown = cparams.dna_nodown;
             dna_params.measure = cparams.measure;
+            dna_params.model_lq = model_lq.get();
+            if (model_lq) {
+                dna_params.nodown = true;
+                dna_params.max_batch = 1;
+            }
             dna = std::make_unique<llama_dna>(model, backend_cpu, dna_params);
         }
 
@@ -5219,6 +5240,7 @@ llama_context_params llama_context_default_params() {
         /*.dna                         =*/ false,
         /*.dna_nodown                  =*/ false,
         /*.dna_pred                    =*/ nullptr,
+        /*.dnp_lq                      =*/ nullptr,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
