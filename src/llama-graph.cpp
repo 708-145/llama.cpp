@@ -2271,20 +2271,20 @@ ggml_tensor * llm_graph_context::build_ffn(
         }
     }
 
-    if (dna_layer && !llama_dna::layer_is_predict(dna_layer)) {
+    if (dna_layer && !dna->layer_can_route(dna_layer)) {
         if (cur->type != GGML_TYPE_F32) {
             cur = ggml_cast(ctx0, cur, GGML_TYPE_F32);
             cb(cur, "dna_x_f32", il);
         }
     }
 
-    if (dna_layer && llama_dna::layer_is_predict(dna_layer)) {
+    if (dna_layer && dna->layer_can_route(dna_layer)) {
         if (cur->ne[1] > dna->params.max_batch) {
             dna_layer = nullptr; // dense FFN, no observer needed after calibration
         }
     }
 
-    if (dna_layer && llama_dna::layer_is_predict(dna_layer)) {
+    if (dna_layer && dna->layer_can_route(dna_layer)) {
         if (cur->type != GGML_TYPE_F32) {
             cur = ggml_cast(ctx0, cur, GGML_TYPE_F32);
             cb(cur, "dna_x_f32", il);
@@ -2753,7 +2753,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // DNA calibration: when the MoE is not yet in PREDICT, the dense MoE path runs
     // and op_expert_observe records the gate/up for the routed experts.
     // In PREDICT the dense MoE path is replaced below; the observer is not added.
-    const bool dna_moe_ready = dna_moe && llama_dna::moe_is_predict(dna_moe);
+    const bool dna_moe_ready = dna_moe && dna->moe_can_route(dna_moe);
     const bool dna_moe_predict = dna_moe_ready &&
         (!dna->params.model_lq || n_tokens <= dna->params.max_batch);
     const bool dna_moe_calib = dna_moe && !dna_moe_ready;

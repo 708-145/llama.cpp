@@ -1905,7 +1905,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     // DNA needs mmap-backed host weights; other callers may continue without mmap.
-    if (params.dna && !ml.use_mmap) {
+    // The no_alloc probe used by --fit forces load_mode=NONE, so it must not
+    // trip this check; the real (allocating) load still hard-requires mmap.
+    if (params.dna && !ml.use_mmap && !ml.no_alloc) {
         throw std::runtime_error("mmap mode requested but mmap is not available");
     }
 

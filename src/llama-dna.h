@@ -59,6 +59,12 @@ struct llama_dna_stats {
     uint64_t meas_mlp_up = 0;
     uint64_t meas_mlp_gate = 0;
     uint64_t meas_mlp_down = 0;
+    // DNP (predict phase only): neuron evaluations by precision.
+    // pred_lq/pred_hq count gate+up actually touched; pred_mu counts
+    // inactive neurons emitted via mu with no gate/up touched.
+    uint64_t pred_lq = 0;
+    uint64_t pred_hq = 0;
+    uint64_t pred_mu = 0;
 };
 
 // predictor kind: kQuant = re-quantized gate weights in any ggml type with a CPU
@@ -82,6 +88,10 @@ enum llama_dna_act {
 
 struct llama_dna_params {
     const llama_model * model_lq = nullptr;
+    bool     dna_only     = false; // calibrate with the quant predictor and skip inactive neurons (DNA)
+    bool     dnp_only     = false; // route from token 0 with a safe threshold, refined online (DNP-only)
+    bool     has_dnp_lq   = false; // an LQ model is loaded; combined DNA+DNP when dna_only too
+    float    dnp_safe_T   = 2.0f;  // DNP-only: initial dead-zone threshold (conservative), refined online
     float    thresh     = 0.5f;  // dead zone half-width, in units of mean |g~| or per-neuron std (see zmode)
     uint32_t n_calib    = 256;   // calibration tokens per phase (calibration runs on the first tokens of inference)
     float    min_active = 0.02f; // floor on the active fraction per layer
@@ -94,7 +104,7 @@ struct llama_dna_params {
     enum llama_dna_pred_kind pred_kind = LLAMA_DNA_PRED_QUANT;
     enum ggml_type           pred_type = GGML_TYPE_IQ4_XS; // quant predictor type
 
-    // env: LLAMA_DNA_T, LLAMA_DNA_CALIB, LLAMA_DNA_MIN_ACTIVE, LLAMA_DNA_ZMODE, LLAMA_DNA_MAX_BATCH, LLAMA_DNA_VERBOSE, LLAMA_DNA_PRED, LLAMA_DNP_SKIP_UP_LQ
+    // env: LLAMA_DNA_T, LLAMA_DNA_CALIB, LLAMA_DNA_MIN_ACTIVE, LLAMA_DNA_ZMODE, LLAMA_DNA_MAX_BATCH, LLAMA_DNA_VERBOSE, LLAMA_DNA_PRED, LLAMA_DNP_SKIP_UP_LQ, LLAMA_DNP_T
     static llama_dna_params from_env();
 
     // select the predictor by name (ggml type name); throws std::runtime_error on unknown names
@@ -137,6 +147,10 @@ public:
 
     static bool moe_is_predict(const llama_dna_moe_layer * moe);
 
+    // moe_is_predict for DNA/combined; for DNP-only every non-null expert
+    // routes from token 0, so this is true once the holder exists
+    bool moe_can_route(const llama_dna_moe_layer * moe) const;
+
     // per-expert routed delta: userdata is the llama_dna_moe_layer*, src0 = x,
     // src1 = gate_up_exps (or gate_exps), src2 = selected_experts ->
     // delta [n_ff, n_expert_used, n_tokens]
@@ -153,6 +167,10 @@ public:
     uint32_t update();
 
     static bool layer_is_predict(const llama_dna_layer * layer);
+
+    // true when this layer may route now: DNA layers after calibration,
+    // DNP-only layers from token 0 (safe threshold, refined online)
+    bool layer_can_route(const llama_dna_layer * layer) const;
 
     // ggml custom ops, userdata is the llama_dna_layer
     static void op_observe(ggml_tensor * dst, int ith, int nth, void * userdata); // src: x, gate out, up out

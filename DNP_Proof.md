@@ -11,11 +11,62 @@ This document specifies Stage 1 (`Proof`) of Dynamic Neuron Precision (DNP) from
 - **Existing quant types only:** No new `ggml` quant types or LUT kernels. Test with HQ = `Q4_K` / `Q5_K` (or `Q4_K_M` / `Q5_K_M`) and LQ = `Q2_K` (transcoded offline as preparation, not at inference startup).
 - **CPU host memory only:** Both HQ and LQ `gate`/`up` tensors must be readable host buffers (`CPU` or `CPU_Mapped`, no repacked extra buffers).
 
+## Modes: DNA-only, DNP-only, DNA+DNP
+
+DNA and DNP are **separate mechanisms** that share the `llama_dna` plumbing
+but differ in *when* a neuron decision is trusted:
+
+- **DNA-only** (`--dna`, no `--dnp-lq`): DNA calibrates with the quant
+  predictor (`STATS` -> `BIAS`), then in `PREDICT` skips inactive neurons
+  entirely (silent contribution = calibrated `mu[i]`, via `op_route` /
+  `op_expert_route` without LQ). Nothing is routed until calibration
+  finishes; before that the dense HQ path runs with observers.
+- **DNP-only** (`--dnp-lq`, **no** `--dna`): there is **no calibration
+  phase**. Layers start in `PREDICT` at token 0 with a **safe default**
+  (`med_est = 0`, `band = 0`, `active_prev = 1` → every neuron HQ, i.e.
+  bit-identical to dense HQ). A per-neuron Welford accumulator over the LQ
+  gate estimate `g~` is maintained on every routed token, and `update()`
+  refines `med_est`/`band` at milestone routed-token counts
+  (8, 32, 128, 512, 2048) using the **safe threshold `LLAMA_DNP_T`**
+  (default 2.0, to be fixed from perplexity sweeps):
+  - `zmode 0`: `band[i] = LLAMA_DNP_T * mean|g|`
+  - `zmode 1`: `band[i] = LLAMA_DNP_T * sd_est[i]` (floored)
+  Inactive neurons use the LQ `gate`/`up` rows; there is no `mu` (no BIAS
+  phase), so `LLAMA_DNP_SKIP_UP_LQ` has no effect and `mu` is never read.
+  **End state (planned):** the global safe threshold is only a seed — each
+  expert gets its own `T_e` optimized for **preserved deviation energy**
+  (`R_e(T_e) = Σ_active dev² / Σ_all dev² >= R_target`,
+  `dev = g~ - med_est`; see [DNP.md](DNP.md) *Per-expert thresholds*).
+  DNP-only refines `T_e` online from the Welford sums
+  (`E[dev²] ≈ sd_est[i]² + (mean[i] - med_est[i])²`); combined mode solves
+  `T_e` at calibration finalize. Until that lands, the global
+  `LLAMA_DNP_T` / `LLAMA_DNA_T` remains in force.
+- **DNA+DNP (combined)** (`--dna --dnp-lq <PATH>`): DNP is used from the
+  first token, so it begins as in DNP-only mode. DNA calibrates first
+  before it influences the decisions (dense HQ + observers, exactly like 
+  DNA-only). Once a layer is in `PREDICT`, DNA's decision selects 
+  **precision instead of skipping**, with one hard rule: 
+  **inactive neurons never touch HQ weights**. The `gate`
+  is *always* the LQ estimate (the calibrated predictor *is* `gate_lq`);
+  HQ is used only for the `up` projection of currently-active neurons.
+  Inactive neurons use the LQ `up` row (or `mu[i]` when `skip_up_lq` is
+  enabled). A neuron that was active at `t-1` but is inactive at `t` must
+  not fault in HQ `gate` pages just because of its previous state. `down`
+  always uses the full HQ projection (`nodown` forced).
+
+`--dnp-lq` no longer implies `--dna`. Internally `llama_context_params.dna`
+still turns the DNA engine on for DNP-only (the routing ops live there),
+but `llama_dna_params` now carries the mode explicitly:
+`dna_only` / `dnp_only` / `has_dnp_lq`, plus `dnp_safe_T`.
+`llama_dna::layer_can_route()` / `moe_can_route()` are the single graph
+gates: DNP-only routes from token 0, DNA/combined only in `PREDICT`.
+
 ## Implemented Interface
 
-- `--dnp-lq <PATH>` loads the LQ GGUF with mmap and no repacking, and enables DNA automatically.
-- DNP automatically uses the full HQ down projection and limits prediction to single-token batches. Calibration still observes the normal dense HQ path.
-- `LLAMA_DNP_SKIP_UP_LQ=1` substitutes the calibrated `mu[i]` for inactive LQ up projections; the default (`0`) computes LQ up for every inactive neuron.
+- `--dnp-lq <PATH>` loads the LQ GGUF with mmap and no repacking. **Without** `--dna` this is DNP-only mode; **with** `--dna` it is combined DNA+DNP (calibrate first, then route). See [Modes](#modes-dna-only-dnp-only-dnadnp).
+- DNP (both modes) automatically uses the full HQ down projection and limits routing to single-token batches. In combined mode calibration still observes the normal dense HQ path; in DNP-only mode there is no calibration — layers route from token 0 with the safe threshold and refine it online.
+- `LLAMA_DNP_T` (default `2.0`) is the DNP-only safe threshold; it is refined online from observed LQ gate estimates (see Modes).
+- `LLAMA_DNP_SKIP_UP_LQ=1` (combined mode only) substitutes the calibrated `mu[i]` for inactive LQ up projections; the default (`0`) computes LQ up for every inactive neuron. Ignored in DNP-only mode (no `mu` exists).
 - LQ layer tensors are paired by layer and shape. Unsupported or non-host tensors are logged and use the ordinary dense FFN fallback.
 
 ---
@@ -30,9 +81,9 @@ Why: `llama_dna` already implements dense FFN eligibility checks, affine bias/sc
 
 1. Quantize input `x` once per unique `vec_dot_type` needed by `gate_hq`, `gate_lq`, `up_hq`, `up_lq`. (When HQ is `Q4_K`/`Q5_K` and LQ is `Q2_K`, all four use `GGML_TYPE_Q8_K`, so `x` is quantized **once**.)
 2. For each neuron `i` in `[0, n_ff)`:
-   - **Gate:** If `active_prev[i] == 1`, compute `g = dot(gate_hq[i], x)`; else compute `g = dot(gate_lq[i], x)`. Apply `gate_b[i]` and `gate_s`.
+   - **Gate:** DNP-only: if `active_prev[i] == 1`, compute `g = dot(gate_hq[i], x)`; else compute `g = dot(gate_lq[i], x)`. Combined DNA+DNP: **always** `g = dot(gate_lq[i], x)` — HQ gate rows are never touched (inactive ⇒ skip LQ too, never HQ). Apply `gate_b[i]` and `gate_s`.
    - **Route:** `is_active = fabsf(g - med_est[i]) >= band[i]`. Store `active_prev[i] = is_active ? 1 : 0`.
-   - **Up:** If `is_active`, compute `u = dot(up_hq[i], x)`; else compute `u = dot(up_lq[i], x)` (or skip `up_lq` and output `mu[i]` when `skip_up_lq` is enabled). Apply `up_b[i]` and `up_s`.
+   - **Up:** If `is_active`, compute `u = dot(up_hq[i], x)`; else compute `u = dot(up_lq[i], x)` (or skip `up_lq` and output `mu[i]` when `skip_up_lq` is enabled, combined mode only). Apply `up_b[i]` and `up_s`.
    - **Output:** `out[i] = llama_dna_act(act, g) * u` (or `mu[i]` when `!is_active && skip_up_lq`).
 3. Feed `out` into the regular HQ `down` projection in `build_ffn`.
 
@@ -132,9 +183,9 @@ At the top of `op_route` (and in `op_expert_route` when `L->is_dnp` is true):
   - MoE (`op_expert_route`): include `e * nb[2]` for expert `e`, and add `n_ff` to the `up` row index when `gate_up_exps` (or `gate_up_exps_lq`) is merged.
 - Loop `for (int64_t i = i0; i < i1; ++i)` (or `0 .. n_ff` per slot in `op_expert_route`):
   1. `const bool was_active = L.active_prev[i] != 0;`
-  2. Compute `g`:
-     - If `was_active`: `L.vec_dot_gate((int) L.n_embd, &g, 0, grow_hq, 0, xq_gate_hq, 0, 1);`
-     - Else: `L.vec_dot_gate_lq((int) L.n_embd, &g, 0, grow_lq, 0, xq_gate_lq, 0, 1);`
+  2. Compute `g` (`const bool gate_hq = was_active && L.params->dnp_only;`):
+     - If `gate_hq` (DNP-only): `L.vec_dot_gate((int) L.n_embd, &g, 0, grow_hq, 0, xq_gate_hq, 0, 1);`
+     - Else: `L.vec_dot_gate_lq((int) L.n_embd, &g, 0, grow_lq, 0, xq_gate_lq, 0, 1);` — in combined mode this is *always* taken: HQ gate rows are never touched, inactive neurons skip LQ but never HQ.
      - Apply `L.gate_b` and `L.gate_s`.
   3. Compute `const bool is_active = fabsf(g - L.med_est[i]) >= L.band[i];`
   4. `L.active_prev[i] = is_active ? 1 : 0;`
@@ -169,7 +220,7 @@ In `llm_graph_context::build_moe_ffn`:
 
 ## Verification and Tuning Plan (on Ook)
 
-The regression tests `test-dnp-proof` and `test-dnp-skip-up-lq` exercise dense and MoE prediction, host GGUF pairing, full down projection counts, and both inactive-up behaviors. They use short calibration and synthetic F32 HQ/LQ GGUFs:
+The regression tests `test-dnp-proof` and `test-dnp-skip-up-lq` exercise dense and MoE prediction, host GGUF pairing, full down projection counts, and both inactive-up behaviors. They use short calibration and synthetic F32 HQ/LQ GGUFs. The tests run in **combined** mode (`dna=true`, `dnp_lq` set) with `LLAMA_DNA_T=1000`, so virtually every neuron is inactive: they assert the combined precision rule — gate always LQ, HQ evals only for active `up` rows (`pred_hq <= pred_lq`), and the `mu` branch taken when `skip_up_lq=1`:
 
 ```sh
 ctest --test-dir build -R '^test-dnp-(proof|skip-up-lq)$' --output-on-failure
@@ -185,9 +236,11 @@ ctest --test-dir build -R '^test-dnp-(proof|skip-up-lq)$' --output-on-failure
    llama-quantize model-f16.gguf model-q2_k.gguf Q2_K
    ```
 
-2. **Correctness firewall (`T = 0.0`):**
-   Run with `LLAMA_DNA_T=0.0 LLAMA_DNA_CALIB=32` and `--dnp-lq <model_q2_k.gguf>`. Verify 100% active neurons and identical tokens/logits to dense HQ.
-3. **Threshold & quality tuning (`--ub 1` for perplexity, `-n 256` for generation):**
+2. **Correctness firewall (combined mode, `T = 0.0`):**
+   Run with `LLAMA_DNA_T=0.0 LLAMA_DNA_CALIB=32` and `--dna --dnp-lq <model_q2_k.gguf>`. Verify 100% active neurons and identical tokens/logits to dense HQ.
+3. **DNP-only safe-threshold tuning (`--ub 1` for perplexity, `-n 256` for generation):**
    - Note: `llama-perplexity` defaults to `-ub 512`, which triggers the `n_tokens > 1` dense fallback in Stage 1. Use `-ub 1` when measuring Stage 1 perplexity, or evaluate decode-token KL/PPL.
-   - Sweep `LLAMA_DNA_T` in `{0.25, 0.5, 0.75, 1.0, 1.5}` and `LLAMA_DNA_ZMODE` in `{0, 1}`, and compare `LLAMA_DNP_SKIP_UP_LQ=0` vs `1`.
-   - Record `corr(g_HQ, g_LQ)` from calibration logs, active %, perplexity, and generation `tokens/s` vs dense HQ (`-t 4` and `-t 10` on Ook).
+   - Sweep `LLAMA_DNP_T` in `{0.5, 1.0, 2.0, 4.0}` and `LLAMA_DNA_ZMODE` in `{0, 1}` in **DNP-only** mode (`--dnp-lq` without `--dna`), and pick the smallest safe threshold whose PPL stays within tolerance of dense. Run the same sweep in **combined** mode (`--dna --dnp-lq`, sweeping `LLAMA_DNA_T`) and compare quality/LQ-fraction; compare `LLAMA_DNP_SKIP_UP_LQ=0` vs `1` in combined mode only.
+   - **LQ quant quality first:** produce the LQ GGUF with an imatrix from the 16-bit source (never double-quantize an already-quantized GGUF); sweeps without imatrix understate DNP (plain-Q2_K knee on granite-3.1-1b-a400m: 2.4% HQ rescues most of T=4→2, but 56% HQ still costs +11.9% PPL).
+   - Record `corr(g_HQ, g_LQ)` from combined-mode calibration logs, active %, the `DNP use:` HQ/LQ/mu split, perplexity, and generation `tokens/s` vs dense HQ (`-t 4` and `-t 10` on Ook). Once per-expert `T_e` lands, sweep `R_target` (preserved deviation energy, start 0.90–0.95) instead of a global `T`, and plot PPL vs HQ share at fixed `R_e`.
+4. **Mode regression checks:** DNA-only (`--dna`) must behave exactly as before (calibration, then `mu` skip, no LQ); DNP-only (`--dnp-lq` alone) must route from token 0 (safe default = all-HQ, then online refinement) with `DNP use:` counters moving; combined (`--dna --dnp-lq`) must stay dense during calibration and only start LQ routing in `PREDICT`.

@@ -221,7 +221,7 @@ llama_context::llama_context(
     cparams.yarn_beta_fast          = params.yarn_beta_fast   >= 0.0f ? params.yarn_beta_fast   : hparams.yarn_beta_fast;
     cparams.yarn_beta_slow          = params.yarn_beta_slow   >= 0.0f ? params.yarn_beta_slow   : hparams.yarn_beta_slow;
     cparams.embeddings              = params.embeddings;
-    cparams.dna                     = params.dna || (params.dnp_lq && *params.dnp_lq);
+    cparams.dna                     = params.dna || (params.dnp_lq && *params.dnp_lq); // internal DNA engine on in DNP-only too
     cparams.dna_nodown              = params.dna_nodown;
     cparams.dna_pred                = params.dna_pred;
     cparams.dnp_lq                  = params.dnp_lq;
@@ -683,6 +683,9 @@ llama_context::llama_context(
                 lq_params.use_extra_bufts = false;
                 lq_params.no_alloc = false;
                 lq_params.dna = true;
+                // DNP-only loads the LQ model with dna=false: it needs mmap
+                // for cold-neuron paging, not the DNA calibration machinery.
+                lq_params.dna = params.dna;
                 model_lq.reset(llama_model_load_from_file(cparams.dnp_lq, lq_params));
                 if (!model_lq) {
                     throw std::runtime_error(std::string("DNP: failed to load LQ model: ") + cparams.dnp_lq);
@@ -702,6 +705,9 @@ llama_context::llama_context(
             dna_params.nodown = cparams.dna_nodown;
             dna_params.measure = cparams.measure;
             dna_params.model_lq = model_lq.get();
+            dna_params.dna_only = params.dna;
+            dna_params.has_dnp_lq = model_lq != nullptr;
+            dna_params.dnp_only = model_lq != nullptr && !params.dna;
             if (model_lq) {
                 dna_params.nodown = true;
                 dna_params.max_batch = 1;

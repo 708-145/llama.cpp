@@ -962,18 +962,21 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         throw std::invalid_argument("error: --prompt-cache-all not supported in interactive mode yet\n");
     }
 
-    if (params.dna) {
+    // DNA and DNP both read host weights directly and need mmap + no-repack.
+    // DNP-only (--dnp-lq without --dna) needs the same forcing: cold neurons
+    // must stay on disk behind mmap.
+    if (params.dna || !params.dnp_lq.empty()) {
         // --repack was given explicitly: hard error (matches the load-mode override handling above).
         // Detection was done in the --repack / -nr handler (params.repack_explicit); the
         // default-on case (no explicit flag) falls through to the forced --no-repack below.
         if (params.repack_explicit && !params.no_extra_bufts) {
             throw std::invalid_argument(
-                "error: DNA forbids weight repacking, but --repack was given explicitly; use --dna with --no-repack (or omit --repack, DNA forces --no-repack by default)\n");
+                "error: DNA/DNP forbids weight repacking, but --repack was given explicitly; use --dna/--dnp-lq with --no-repack (or omit --repack, DNA/DNP forces --no-repack by default)\n");
         }
         if (params.load_mode != LLAMA_LOAD_MODE_AUTO &&
             params.load_mode != LLAMA_LOAD_MODE_MMAP && params.load_mode != LLAMA_LOAD_MODE_MMAP_MLOCK) {
             throw std::invalid_argument(string_format(
-                "error: DNA requires memory-mapped weights, but --load-mode was set to \"%s\"; use --load-mode=mmap or remove the override (DNA reads host weights directly)\n",
+                "error: DNA/DNP requires memory-mapped weights, but --load-mode was set to \"%s\"; use --load-mode=mmap or remove the override (DNA/DNP reads host weights directly)\n",
                 llama_load_mode_name(params.load_mode)));
         }
         if (params.load_mode == LLAMA_LOAD_MODE_AUTO) {
@@ -982,8 +985,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         if (params.no_extra_bufts) {
             // explicitly disabled repacking: compatible
         } else {
-            params.no_extra_bufts = true; // DNA is forced to no-repack
-            COM_INF("%s\n", "DNA mode: preventing repack for quant weights (weights stay in mmap host buffers for direct row access)");
+            params.no_extra_bufts = true; // DNA/DNP is forced to no-repack
+            COM_INF("%s\n", "DNA/DNP mode: preventing repack for quant weights (weights stay in mmap host buffers for direct row access)");
         }
     }
 
@@ -2576,10 +2579,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_DNAPRED"));
     add_opt(common_arg(
         {"--dnp-lq"}, "PATH",
-        "low-quality GGUF for Dynamic Neuron Precision; enables --dna and requires mmap/no-repack",
+        "low-quality GGUF for Dynamic Neuron Precision; DNP-only mode unless --dna is also given (combined: DNA calibrates first, then routes inactive neurons to LQ); requires mmap/no-repack",
         [](common_params & params, const std::string & value) {
             params.dnp_lq = value;
-            params.dna = true;
         }
     ).set_env("LLAMA_ARG_DNP_LQ"));
     add_opt(common_arg(

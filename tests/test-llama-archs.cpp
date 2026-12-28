@@ -1309,6 +1309,10 @@ static int test_dnp_proof(const size_t seed, const float stdev) {
             dna->params.max_batch != 1 || dna->params.dnp_skip_up_lq != skip_up_lq) {
             throw std::runtime_error("DNP parameters did not reach the DNA runtime");
         }
+        // combined mode: DNA calibrates, DNP routes; never DNP-only here
+        if (!dna->params.dna_only || dna->params.dnp_only || !dna->params.has_dnp_lq) {
+            throw std::runtime_error("DNP proof test must run in combined DNA+DNP mode");
+        }
 
         const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(hq_model.get()));
         const std::vector<llama_token> tokens = get_tokens(240, n_vocab, seed);
@@ -1375,6 +1379,34 @@ static int test_dnp_proof(const size_t seed, const float stdev) {
             }
             if (measured.mlp_gate != expected_gate || measured.mlp_down != expected_down) {
                 throw std::runtime_error("DNP dense route did not count full gate/down projections");
+            }
+        }
+
+        // Combined-mode precision rule: gate is always the LQ estimate and
+        // HQ rows are touched only for currently-active up projections, so
+        // over one routed token HQ evals <= active neurons (+ router) and
+        // LQ evals cover at least every gate evaluation.
+        {
+            const llama_dna_stats before = dna->get_stats();
+            decode(1);
+            const llama_dna_stats after = dna->get_stats();
+            const uint64_t d_hq = after.pred_hq - before.pred_hq;
+            const uint64_t d_lq = after.pred_lq - before.pred_lq;
+            const uint64_t d_mu = after.pred_mu - before.pred_mu;
+            if (d_lq == 0) {
+                throw std::runtime_error("DNP combined mode evaluated no LQ gate rows");
+            }
+            // With T=1000 virtually every neuron is inactive: LQ gate evals
+            // must dominate HQ evals (HQ only for the few active up rows).
+            // Under the old was_active gate rule HQ would dominate instead.
+            if (d_hq > d_lq) {
+                throw std::runtime_error("DNP combined mode touched more HQ than LQ rows (gate must always be LQ)");
+            }
+            if (skip_up_lq && d_mu == 0) {
+                throw std::runtime_error("DNP combined mode with skip_up_lq took no mu branch");
+            }
+            if (d_hq + d_lq + d_mu == 0) {
+                throw std::runtime_error("DNP combined mode recorded no precision counters");
             }
         }
     };

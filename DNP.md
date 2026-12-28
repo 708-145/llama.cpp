@@ -7,19 +7,35 @@ Dynamic Neuron Precision (DNP) replaces DNA's separate predictor pass (`pred_q`)
 - **HQ GGUF**: high-quality weights (for example `Q4_K` or `Q5_K`), used for attention, norms, embeddings, active MLP neurons, and (initially) the full `down` projection.
 - **LQ GGUF**: low-quality weights (for example `TQ1_0` or `Q2_K`), used only for inactive MLP `gate` and `up` neurons.
 
-Per token during generation (`n_tokens == 1`):
+DNP comes in two flavours (see [DNP_Proof.md](DNP_Proof.md) §Modes for the full spec):
+
+- **DNP-only** (`--dnp-lq`, no `--dna`): no calibration phase. Layers route from token 0 with a safe threshold (`LLAMA_DNP_T`, default 2.0) that is refined online from observed LQ gate estimates. The safe default (`med = 0`, `band = 0`) evaluates everything in HQ, so the run starts bit-identical to dense HQ.
+- **DNA+DNP combined** (`--dna --dnp-lq`): DNA calibrates first (dense HQ + observers), then DNA's activity decision selects precision instead of skipping — with one hard rule: **inactive neurons skip LQ but never touch HQ weights**.
+
+Per token during generation (`n_tokens == 1`), DNP-only:
 
 1. **Gate (`100%` of neurons, evaluated once):**
    - Neurons in `active[t-1]` are evaluated with HQ `gate` weights.
    - Neurons not in `active[t-1]` are evaluated with LQ `gate` weights.
-   - Update `active[t]` from the resulting gate vector using the calibrated dead-zone rule (`|g[i] - med[i]| >= band[i]`).
+   - Update `active[t]` from the resulting gate vector using the dead-zone rule (`|g[i] - med[i]| >= band[i]`).
+2. **Up:**
+   - Neurons in `active[t]` are evaluated with HQ `up` weights.
+   - Inactive neurons are evaluated with LQ `up` weights.
+3. **Down:**
+   - Initially uses the regular full HQ `down` matrix (same as `DNA --nodown`).
+
+Per token during generation, combined DNA+DNP:
+
+1. **Gate (`100%` of neurons, evaluated once, always LQ):**
+   - Every neuron is evaluated with LQ `gate` weights — the calibrated predictor *is* `gate_lq`, so HQ gate rows are never touched.
+   - Update `active[t]` using the calibrated dead-zone rule (`|g[i] - med[i]| >= band[i]`).
 2. **Up:**
    - Neurons in `active[t]` are evaluated with HQ `up` weights.
    - Inactive neurons are evaluated with LQ `up` weights (or optionally skipped using calibrated `mu[i]`).
 3. **Down:**
    - Initially uses the regular full HQ `down` matrix (same as `DNA --nodown`).
 
-Because every inactive `gate` neuron is still evaluated in LQ, silent neurons can turn back on when the input changes. This avoids the latching/collapse problem of reusing `active[t-1]` without an `x[t]` signal, while also avoiding DNA's duplicate `pred_q` + `gate` evaluation on active neurons.
+Because every `gate` neuron is still evaluated (in LQ in combined mode, in LQ/HQ by `active[t-1]` in DNP-only mode), silent neurons can turn back on when the input changes. This avoids the latching/collapse problem of reusing `active[t-1]` without an `x[t]` signal, while also avoiding DNA's duplicate `pred_q` + `gate` evaluation on active neurons. In combined mode it additionally guarantees that an inactive neuron never faults in HQ `gate` pages merely because it was active last token.
 
 ## Staging
 
@@ -102,6 +118,54 @@ MLP weight bytes read per token at `35%` active (with HQ `down`):
 
 1. **Ternary quantization error on non-ternary models:** `TQ1_0` restricts weights to `{-1, 0, +1}` per 256-weight block. Standard `Q4_K`/`Q5_K` models were not trained for ternary weights, so `corr(g_HQ, g_LQ)` and dead-zone routing accuracy must be measured before committing to `TQ1_0` (and compared against `TQ2_0` at `2.0625 bpw` and `Q2_K`, both also `Q8_K`).
 2. **SIMD kernel assumption:** With a smart SIMD `TQ1_0` kernel that avoids slow scalar/LUT unpacking, `TQ1_0` can be assumed high speed (`1.6875 bpw`). A fast `nr1 > 1` `Q8_K` x `TQ1_0` path is needed so prefill speculation and `up_LQ` batching match `Q4_K`/`Q5_K` compute density.
+3. **LQ quality dominates the knee:** DNP-only sweeps on granite-3.1-1b-a400m (HQ = `IQ4_XS`, LQ = plain `Q2_K` without imatrix) show a strong knee — 2.4% HQ evals rescue most of the quality between `T=4` and `T=2` — but even 56% HQ only reaches +11.9% PPL. An imatrix-quantized `Q2_K` (and quantizing from the 16-bit source, not double-quantizing) is expected to move the whole curve; quality comparisons across LQ quants must use the same tuning protocol below.
+
+---
+
+## Per-expert thresholds: preserved deviation energy
+
+A single global threshold `T` is **not** the end state. Different
+layers/experts differ in `corr(g_HQ, g_LQ)`, activation scale, routing
+frequency and downstream sensitivity, so **each expert needs its own
+threshold `T_e`, optimized for preserved deviation energy** rather than a
+fixed active fraction.
+
+For expert `e` at threshold `T_e`, with `dev[t,i] = g~[t,i] - med[i]` over
+routed tokens `t` and neurons `i`:
+
+```text
+R_e(T_e) = Σ_{t} Σ_{i: active_e(T_e)} dev[t,i]²  /  Σ_{t} Σ_{i} dev[t,i]²
+```
+
+`R_e` is the fraction of the total squared gate deviation that stays in HQ.
+Choose the **largest** `T_e` (most LQ work) such that
+`R_e(T_e) >= R_target`, with `R_target` a single global knob (start with
+0.90–0.95; fix it from perplexity sweeps). Equivalently: rank neurons by
+their `dev²` contribution and keep the top-energy prefix in HQ.
+
+Why deviation energy, not active fraction:
+
+- It measures the signal that actually escapes the dead zone — the part
+  the `down` projection sees — instead of counting neurons.
+- `band[i] = T_e * mean|g|` (zmode 0) / `T_e * sd_est[i]` (zmode 1) with a
+  per-expert `T_e` makes the *energy* criterion uniform across experts even
+  when their scales and correlations differ.
+- The empirical knee (small HQ share rescues most quality) is exactly the
+  signature of heavy-tailed `dev²`: a few neurons carry most of the energy.
+
+Implementation notes:
+
+- Combined mode: compute `R_e` during calibration (STATS/BIAS observers
+  already see `g`, `g~`, `med`, `band`); solve `T_e` at finalize time
+  (binary search on the reservoir) instead of shrinking a global `band`
+  via `min_active`.
+- DNP-only: estimate `E[dev²]` per neuron online from the Welford sums
+  (`sd_est[i]² + (mean[i] - med[i])²`); at refinement milestones solve
+  `T_e` from the sorted expected energies, replacing the global
+  `LLAMA_DNP_T` seed. `LLAMA_DNP_T` remains the initial safe default
+  before enough routed tokens accumulate.
+- Report per-expert `R_e` alongside the existing `DNP use:` HQ/LQ counters
+  so sweeps can plot PPL vs HQ share *at fixed preserved energy*.
 
 ---
 
@@ -112,12 +176,13 @@ MLP weight bytes read per token at `35%` active (with HQ `down`):
    - Pair `ffn_gate` and `ffn_up` tensors by layer and shape (including per-expert and merged MoE layouts), requiring readable host buffers and supported CPU dot-product traits.
 2. **Calibration and state:**
    - Reuse DNA's calibration phases to learn per-neuron `med` and `band` on `gate_LQ` (and `mu` if optional `up` skipping is enabled).
+   - **Per-expert thresholds:** optimize each expert's `T_e` for preserved deviation energy (`R_e(T_e) >= R_target`, see *Per-expert thresholds* above) instead of one global `T`. DNP-only mode seeds with the global safe `LLAMA_DNP_T` and refines `T_e` online from Welford sums.
    - Maintain an `active_prev` bitmask (`[n_ff]`) per layer/expert, initialized to all-active or updated after each token.
    - Note: neurons that transition from `inactive[t-1]` to `active[t]` can either keep their `g_LQ` value for `silu(g) * u_HQ` or optionally re-evaluate `g_HQ` (measure PPL impact of both).
 3. **Generation operator (`n_tokens == 1`):**
    - Quantize `x` once to `Q8_K`.
-   - Split threads over `n_ff`: evaluate `vec_dot_gate_hq` for `active_prev[i]` and `vec_dot_gate_lq` for `!active_prev[i]`.
-   - Compute `active_curr[i] = |g[i] - med[i]| >= band[i]`, evaluate `vec_dot_up_hq` or `vec_dot_up_lq` (or `mu[i]`), compute `act(g[i]) * u[i]`, and store `active_prev = active_curr`.
+   - Split threads over `n_ff`. DNP-only: evaluate `vec_dot_gate_hq` for `active_prev[i]` and `vec_dot_gate_lq` for `!active_prev[i]`. Combined DNA+DNP: **always** `vec_dot_gate_lq` (HQ gate rows are never touched; inactive neurons skip LQ but never HQ).
+   - Compute `active_curr[i] = |g[i] - med[i]| >= band[i]`, evaluate `vec_dot_up_hq` (active) or `vec_dot_up_lq`/`mu[i]` (inactive), compute `act(g[i]) * u[i]`, and store `active_prev = active_curr`.
    - Feed output into the regular HQ `down` `build_lora_mm`.
 4. **Prefill path (`n_tokens > 1`):**
    - Quantize all `n_tokens` inputs once to `Q8_K`.
