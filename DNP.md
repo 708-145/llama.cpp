@@ -9,7 +9,7 @@ Dynamic Neuron Precision (DNP) replaces DNA's separate predictor pass (`pred_q`)
 
 DNP comes in two flavours (see [DNP_Proof.md](DNP_Proof.md) §Modes for the full spec):
 
-- **DNP-only** (`--dnp-lq`, no `--dna`): no calibration phase. Prediction **always starts with HQ**: every neuron starts HQ-active and only flips to LQ state after its LQ estimate has been inactive for `LLAMA_DNP_WAIT` consecutive tokens (default 1). Routing uses a safe threshold (`LLAMA_DNP_T`, default 2.0) that is refined online from observed LQ gate estimates. The safe default (`med = 0`, `band = 0`) evaluates everything in HQ, so the run starts bit-identical to dense HQ.
+- **DNP-only** (`--dnp-lq`, no `--dna`): no calibration phase. Prediction **always starts with HQ**: every neuron starts HQ-active and only flips to LQ state after its LQ estimate has been inactive for `LLAMA_DNP_WAIT` consecutive tokens (default 1). Routing uses a safe seed threshold (`LLAMA_DNP_T`, default 0.3) that is refined online from observed LQ gate estimates; with `LLAMA_DNP_R` set (default 0.95) each expert's threshold is solved per-expert for preserved deviation energy. The safe default (`med = 0`, `band = 0`) evaluates everything in HQ, so the run starts bit-identical to dense HQ.
 - **DNA+DNP combined** (`--dna --dnp-lq`): DNA calibrates first (dense HQ + observers), then DNA's activity decision selects precision instead of skipping — with one hard rule: **inactive neurons skip LQ but never touch HQ weights**.
 
 Per token during generation (`n_tokens == 1`), DNP-only:
@@ -124,11 +124,48 @@ MLP weight bytes read per token at `35%` active (with HQ `down`):
 
 ## Per-expert thresholds: preserved deviation energy
 
-A single global threshold `T` is **not** the end state. Different
-layers/experts differ in `corr(g_HQ, g_LQ)`, activation scale, routing
-frequency and downstream sensitivity, so **each expert needs its own
-threshold `T_e`, optimized for preserved deviation energy** rather than a
-fixed active fraction.
+> **Empirical conclusion (granite-3.1-1b-a400m, imatrix HQ=`Q5_K_M` /
+> LQ=`IQ3_XXS`, DNP-only): a single global threshold is sufficient.**
+> Sweeping the global `T` over 0.2–1.0 is flat (PPL 9.4356–9.5607), and
+> solving per-expert `T_e` for preserved deviation energy over
+> `R_target` 0.80–0.99 is equally flat (PPL 9.4700–9.5398, HQ share
+> 1.8–2.6%) — the R=0 control (global T only) matches the best R point.
+> The remaining ~+10% PPL vs dense HQ is bulk LQ approximation error on
+> the inactive neurons, not threshold misallocation. **Default:
+> `LLAMA_DNP_T = 0.3`** (best measured, middle of the flat region);
+> `LLAMA_DNP_R` (default 0.95) remains available but is not required for
+> quality on this pair. Revisit per-expert tuning only if a future pair
+> shows a non-flat global-T curve.
+>
+> Measured results (WikiText-2, 4×512 chunks, `-b 512 -t 4 --fit off -ub 1`,
+> DNP-only, HQ-first latch WAIT=1; HQ = `Q5_K_M` dense PPL 8.6366,
+> LQ = `IQ3_XXS` dense PPL 11.2181):
+>
+> | global `T` | PPL | vs dense HQ | HQ evals |
+> |---:|---:|---:|---:|
+> | 0.2 | 9.4984 | +10.0% | 3.1% |
+> | **0.3** | **9.4356** | **+9.2%** | 2.6% |
+> | 0.4 | 9.5102 | +10.1% | 2.3% |
+> | 0.5 | 9.5226 | +10.3% | 2.2% |
+> | 0.6 | 9.5607 | +10.7% | 2.1% |
+> | 0.8 | 9.5368 | +10.4% | 1.9% |
+> | 1.0 | 9.4933 | +9.9% | 1.9% |
+>
+> | `R_target` (per-expert `T_e`) | PPL | vs dense HQ | HQ evals | median `T_e` |
+> |---:|---:|---:|---:|---:|
+> | 0.80 | 9.4928 | +9.9% | 1.8% | 0.944 |
+> | 0.85 | 9.4891 | +9.9% | 1.9% | 0.834 |
+> | 0.90 | 9.5299 | +10.3% | 2.0% | 0.711 |
+> | 0.95 | 9.5060 | +10.1% | 2.1% | 0.549 |
+> | 0.97 | 9.5398 | +10.5% | 2.2% | 0.456 |
+> | 0.99 | 9.4700 | +9.7% | 2.6% | 0.311 |
+> | 0 (control, global T=0.3) | 9.4356 | +9.2% | 2.6% | — |
+
+Different layers/experts differ in `corr(g_HQ, g_LQ)`, activation scale,
+routing frequency and downstream sensitivity, so a per-expert threshold
+`T_e` optimized for preserved deviation energy (below) was implemented as
+the principled option — it is kept for pairs where the global curve is
+not flat, per the conclusion above.
 
 For expert `e` at threshold `T_e`, with `dev[t,i] = g~[t,i] - med[i]` over
 routed tokens `t` and neurons `i`:
@@ -153,17 +190,17 @@ Why deviation energy, not active fraction:
 - The empirical knee (small HQ share rescues most quality) is exactly the
   signature of heavy-tailed `dev²`: a few neurons carry most of the energy.
 
-Implementation notes:
+Implementation notes (implemented; `LLAMA_DNP_R`, default 0.95, `0` = off):
 
 - Combined mode: compute `R_e` during calibration (STATS/BIAS observers
   already see `g`, `g~`, `med`, `band`); solve `T_e` at finalize time
-  (binary search on the reservoir) instead of shrinking a global `band`
-  via `min_active`.
+  (binary search on the `res_est` reservoir) instead of shrinking a global
+  `band` via `min_active`.
 - DNP-only: estimate `E[dev²]` per neuron online from the Welford sums
-  (`sd_est[i]² + (mean[i] - med[i])²`); at refinement milestones solve
-  `T_e` from the sorted expected energies, replacing the global
-  `LLAMA_DNP_T` seed. `LLAMA_DNP_T` remains the initial safe default
-  before enough routed tokens accumulate.
+  (`sd_est[i]²`); at refinement milestones solve `T_e` with a Gaussian
+  tail-energy model (`a·φ(a) + Q(a)`), replacing the global `LLAMA_DNP_T`
+  seed (default 0.3, best measured on the imatrix Q5/IQ3 pair).
+  `LLAMA_DNP_T` remains the seed before enough routed tokens accumulate.
 - Report per-expert `R_e` alongside the existing `DNP use:` HQ/LQ counters
   so sweeps can plot PPL vs HQ share *at fixed preserved energy*.
 
@@ -176,7 +213,7 @@ Implementation notes:
    - Pair `ffn_gate` and `ffn_up` tensors by layer and shape (including per-expert and merged MoE layouts), requiring readable host buffers and supported CPU dot-product traits.
 2. **Calibration and state:**
    - Reuse DNA's calibration phases to learn per-neuron `med` and `band` on `gate_LQ` (and `mu` if optional `up` skipping is enabled).
-   - **Per-expert thresholds:** optimize each expert's `T_e` for preserved deviation energy (`R_e(T_e) >= R_target`, see *Per-expert thresholds* above) instead of one global `T`. DNP-only mode seeds with the global safe `LLAMA_DNP_T` and refines `T_e` online from Welford sums.
+   - **Thresholds:** a single global `T` is sufficient in practice (`LLAMA_DNP_T = 0.3` default; see *Per-expert thresholds* conclusion). Per-expert `T_e` from preserved deviation energy (`R_e(T_e) >= R_target`, `LLAMA_DNP_R`) is implemented but optional — DNP-only mode seeds with the global safe `LLAMA_DNP_T` and refines `T_e` online from Welford sums when `R` is set.
    - Maintain an `active_prev` bitmask (`[n_ff]`) per layer/expert, initialized to all-active or updated after each token.
    - Note: neurons that transition from `inactive[t-1]` to `active[t]` can either keep their `g_LQ` value for `silu(g) * u_HQ` or optionally re-evaluate `g_HQ` (measure PPL impact of both).
 3. **Generation operator (`n_tokens == 1`):**

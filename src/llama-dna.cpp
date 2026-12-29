@@ -112,6 +112,9 @@ struct llama_dna_layer {
     uint32_t dnp_refine_n = 0;   // routed tokens accounted for in the Welford sums
     uint32_t n_tok_at_refine = 0; // last milestone token count at which we refined
     std::vector<double> w_sum, w_sum2;
+    // per-expert threshold solve (preserved deviation energy)
+    float  thresh_e   = 0.0f; // solved T_e (band = thresh_e * unit); 0 = use global
+    double preserved_e = 1.0; // achieved R_e at thresh_e
     // DNP-only HQ-first latch: consecutive tokens with |ge - med| < band
     // before a neuron flips HQ -> LQ (0 = already latched/inactive,
     // >= dnp_wait = latched). Reset to 0 on the first active token.
@@ -466,9 +469,44 @@ static inline void llama_dna_inactive_run_touch(llama_dna_layer & L, int64_t i, 
     }
 }
 
+// Preserved-deviation-energy helpers. For a standard normal, the fraction
+// of E[x^2] lying outside |x| >= a is 2*(a*phi(a) + Q(a)) (two-sided),
+// phi the pdf and Q the upper tail. At a=0 this is 1. Used to solve a
+// per-expert threshold T_e for a target R.
+static double llama_dna_gauss_tail_energy(double a) {
+    const double phi = exp(-0.5 * a * a) * 0.3989422804014327; // 1/sqrt(2pi)
+    const double q   = 0.5 * erfc(a * 0.7071067811865476);
+    return 2.0 * (a * phi + q);
+}
+
+// Largest a >= 0 with tail_energy(a) >= r (r in (0,1]); monotone decreasing.
+static double llama_dna_solve_gauss_a(double r) {
+    if (r <= 0.0) {
+        return 1e6;
+    }
+    if (r >= 1.0) {
+        return 0.0;
+    }
+    double lo = 0.0, hi = 1.0;
+    while (llama_dna_gauss_tail_energy(hi) > r && hi < 1e4) {
+        hi *= 2.0;
+    }
+    for (int it = 0; it < 60; ++it) {
+        const double mid = 0.5 * (lo + hi);
+        if (llama_dna_gauss_tail_energy(mid) >= r) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
 // DNP-only: recompute med_est/band from the Welford sums collected so far.
-// med = running mean of g~; band = dnp_safe_T * mean|g| (zmode 0) or
-// dnp_safe_T * sd[i] (zmode 1). Small floor keeps dead neurons in bounds.
+// med = running mean of g~. Without an R target: band = dnp_safe_T * unit
+// (unit = mean|g| in zmode 0, per-neuron sd_est in zmode 1). With an R
+// target (dnp_r_target > 0): solve a per-expert threshold T_e from the
+// Gaussian tail-energy model so preserved deviation energy R_e >= target.
 static void llama_dna_refine_dnp_layer(llama_dna_layer & L) {
     const uint32_t n = L.dnp_refine_n;
     if (n == 0 || L.n_ff <= 0 || L.w_sum.empty()) {
@@ -480,16 +518,68 @@ static void llama_dna_refine_dnp_layer(llama_dna_layer & L) {
     }
     L.m_est = (float) (sum_abs / ((double) n * (double) L.n_ff));
     const double floor_band = 1e-3 * (double) L.m_est;
+    std::vector<double> sd(L.n_ff);
     for (int64_t i = 0; i < L.n_ff; ++i) {
         const double mean = L.w_sum[(size_t) i] / (double) n;
         L.med_est[(size_t) i] = (float) mean;
-        if (L.params->zmode) {
-            double var = L.w_sum2[(size_t) i] / (double) n - mean * mean;
-            var = var > 0.0 ? var : 0.0;
-            L.band[(size_t) i] = L.params->dnp_safe_T *
-                                 (float) std::max(sqrt(var), floor_band);
-        } else {
-            L.band[(size_t) i] = L.params->dnp_safe_T * L.m_est;
+        double var = L.w_sum2[(size_t) i] / (double) n - mean * mean;
+        var = var > 0.0 ? var : 0.0;
+        sd[(size_t) i] = sqrt(var);
+    }
+    const double r_target = (double) L.params->dnp_r_target;
+    if (r_target > 0.0 && r_target < 1.0) {
+        // E[dev^2] per neuron (dev measured from med_est == mean here)
+        double tot_e = 0.0;
+        for (int64_t i = 0; i < L.n_ff; ++i) {
+            tot_e += sd[(size_t) i] * sd[(size_t) i];
+        }
+        if (!(tot_e > 0.0)) {
+            L.thresh_e = 0.0f; L.preserved_e = 1.0; L.dnp_refined = true; return;
+        }
+        auto preserved_at = [&](double T) {
+            double num = 0.0;
+            for (int64_t i = 0; i < L.n_ff; ++i) {
+                const double s = sd[(size_t) i];
+                const double e_i = s * s;
+                if (e_i <= 0.0) {
+                    continue;
+                }
+                const double unit = L.params->zmode ? s : (double) L.m_est;
+                const double a = (T * unit) / s;
+                num += e_i * llama_dna_gauss_tail_energy(a);
+            }
+            return num / tot_e;
+        };
+        double lo = 0.0, hi = 1.0;
+        while (preserved_at(hi) > r_target && hi < 1e4) {
+            hi *= 2.0;
+        }
+        for (int it = 0; it < 50; ++it) {
+            const double mid = 0.5 * (lo + hi);
+            if (preserved_at(mid) >= r_target) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        const double T_e = lo;
+        L.thresh_e = (float) T_e;
+        L.preserved_e = preserved_at(T_e);
+        for (int64_t i = 0; i < L.n_ff; ++i) {
+            const double unit = L.params->zmode ? std::max(sd[(size_t) i], floor_band)
+                                                : (double) L.m_est;
+            L.band[(size_t) i] = (float) (T_e * unit);
+        }
+    } else {
+        L.thresh_e = 0.0f;
+        L.preserved_e = 1.0;
+        for (int64_t i = 0; i < L.n_ff; ++i) {
+            if (L.params->zmode) {
+                L.band[(size_t) i] = L.params->dnp_safe_T *
+                                     (float) std::max(sd[(size_t) i], floor_band);
+            } else {
+                L.band[(size_t) i] = L.params->dnp_safe_T * L.m_est;
+            }
         }
     }
     L.dnp_refined = true;
@@ -545,6 +635,57 @@ static void llama_dna_finalize_stats(llama_dna_layer & L) {
         LLAMA_LOG_ERROR("%s: layer %3d: stats over %u tokens: |med|/sd = %.2f, sd = %.3f, sd_est = %.3f, mean |g~| = %.3f, corr(g, g~) = %.3f\n",
                 __func__, L.il, L.n_tok, sum_bias / std::max(1, n_corr), sum_sd / L.n_ff,
                 sum_sd_est / L.n_ff, L.m_est, sum_corr / std::max(1, n_corr));
+    }
+
+    // Combined DNA+DNP with an R target: solve a per-expert band scale so
+    // the *empirical* preserved deviation energy on the res_est reservoir
+    // hits the target. Largest scale (most LQ) with R_e >= target.
+    L.thresh_e = 0.0f; L.preserved_e = 1.0;
+    const double r_target = (double) L.params->dnp_r_target;
+    if (L.is_dnp && r_target > 0.0 && r_target < 1.0 && n > 0 && L.n_ff > 0) {
+        double tot_e = 0.0;
+        for (int64_t i = 0; i < L.n_ff; ++i) {
+            const float * row = L.res_est.data() + i * R;
+            const double med = (double) L.med_est[(size_t) i];
+            for (int t = 0; t < n; ++t) {
+                const double dev = (double) row[t] - med;
+                tot_e += dev * dev;
+            }
+        }
+        if (tot_e > 0.0) {
+            auto preserved_at = [&](double scale) {
+                double num = 0.0;
+                for (int64_t i = 0; i < L.n_ff; ++i) {
+                    const float * row = L.res_est.data() + i * R;
+                    const double med = (double) L.med_est[(size_t) i];
+                    const double b = scale * (double) L.band[(size_t) i];
+                    for (int t = 0; t < n; ++t) {
+                        const double dev = fabs((double) row[t] - med);
+                        if (dev >= b) {
+                            num += dev * dev;
+                        }
+                    }
+                }
+                return num / tot_e;
+            };
+            double lo = 0.0, hi = 1.0;
+            while (preserved_at(hi) > r_target && hi < 1e4) {
+                hi *= 2.0;
+            }
+            for (int it = 0; it < 50; ++it) {
+                const double mid = 0.5 * (lo + hi);
+                if (preserved_at(mid) >= r_target) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            L.thresh_e = (float) (lo * (double) L.params->thresh);
+            L.preserved_e = preserved_at(lo);
+            for (int64_t i = 0; i < L.n_ff; ++i) {
+                L.band[(size_t) i] = (float) (lo * (double) L.band[(size_t) i]);
+            }
+        }
     }
 
     std::vector<float>().swap(L.res_est);
@@ -755,6 +896,7 @@ llama_dna_params llama_dna_params::from_env() {
     p.verbose    = llama_dna_env_int  ("LLAMA_DNA_VERBOSE",    p.verbose);
     p.dnp_skip_up_lq = llama_dna_env_int("LLAMA_DNP_SKIP_UP_LQ", p.dnp_skip_up_lq ? 1 : 0) != 0;
     p.dnp_safe_T   = llama_dna_env_float("LLAMA_DNP_T",          p.dnp_safe_T);
+    p.dnp_r_target = llama_dna_env_float("LLAMA_DNP_R",          p.dnp_r_target);
     { const int w = llama_dna_env_int("LLAMA_DNP_WAIT", (int) p.dnp_wait); p.dnp_wait = w > 0 ? (uint32_t) w : 1; }
     if (const char * v = getenv("LLAMA_DNA_PRED"); v && *v) {
         p.set_pred_from_name(v);
@@ -784,6 +926,9 @@ llama_dna::llama_dna(const llama_model & model, ggml_backend_t backend_cpu, cons
     if (params.n_calib == 0 || params.thresh < 0.0f) {
         throw std::runtime_error("DNA: invalid calibration parameters");
     }
+    if (params.dnp_r_target < 0.0f || params.dnp_r_target >= 1.0f) {
+        throw std::runtime_error("DNP: LLAMA_DNP_R must be in [0, 1) (0 = off, use global T)");
+    }
 
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
     get_traits = reg ? (get_type_traits_cpu_t) ggml_backend_reg_get_proc_address(reg, "ggml_get_type_traits_cpu") : nullptr;
@@ -807,12 +952,12 @@ llama_dna::llama_dna(const llama_model & model, ggml_backend_t backend_cpu, cons
     fast = g_x86_fast;
 #endif
     if (params.dnp_only) {
-        LLAMA_LOG_ERROR("%s: DNP-only enabled: LQ model, safe T = %.2f (refined online), HQ-first latch wait = %u, max_batch = %d, skip_up_lq = %d, simd = %d\n",
-                __func__, params.dnp_safe_T, params.dnp_wait,
+        LLAMA_LOG_ERROR("%s: DNP-only enabled: LQ model, safe T = %.2f (refined online), per-expert R = %.2f, HQ-first latch wait = %u, max_batch = %d, skip_up_lq = %d, simd = %d\n",
+                __func__, params.dnp_safe_T, (double) params.dnp_r_target, params.dnp_wait,
                 params.max_batch, params.dnp_skip_up_lq, fast);
     } else if (params.has_dnp_lq) {
-        LLAMA_LOG_ERROR("%s: DNA+DNP enabled: calibrate first, then route inactive neurons to LQ, T = %.2f, calib = %u tokens/phase, min_active = %.1f%%, zmode = %d, max_batch = %d, skip_up_lq = %d, simd = %d\n",
-                __func__, params.thresh, params.n_calib, 100.0f*params.min_active,
+        LLAMA_LOG_ERROR("%s: DNA+DNP enabled: calibrate first, then route inactive neurons to LQ, T = %.2f, per-expert R = %.2f, calib = %u tokens/phase, min_active = %.1f%%, zmode = %d, max_batch = %d, skip_up_lq = %d, simd = %d\n",
+                __func__, params.thresh, (double) params.dnp_r_target, params.n_calib, 100.0f*params.min_active,
                 params.zmode, params.max_batch, params.dnp_skip_up_lq, fast);
     } else {
         LLAMA_LOG_ERROR("%s: DNA enabled: pred = %s, T = %.2f, calib = %u tokens/phase, min_active = %.1f%%, zmode = %d, max_batch = %d, simd = %d\n",
@@ -1408,10 +1553,11 @@ void llama_dna::print_stats() const {
             return;
         }
         if (L->is_moe) {
-            LLAMA_LOG_ERROR("llama_dna::print_stats: layer %3d expert %d: %" PRIu64 " routed tokens predicted, active = %.1f%%, HQ = %" PRIu64 ", LQ = %" PRIu64 ", mu = %" PRIu64 "\n",
+            LLAMA_LOG_ERROR("llama_dna::print_stats: layer %3d expert %d: %" PRIu64 " routed tokens predicted, active = %.1f%%, HQ = %" PRIu64 ", LQ = %" PRIu64 ", mu = %" PRIu64 ", T_e = %.3f, R_e = %.3f\n",
                     L->il, L->expert, n_tok,
                     100.0 * (double) L->pred_act.load() / ((double) n_tok * L->n_ff),
-                    L->pred_hq.load(), L->pred_lq.load(), L->pred_mu.load());
+                    L->pred_hq.load(), L->pred_lq.load(), L->pred_mu.load(),
+                    (double) L->thresh_e, L->preserved_e);
         } else {
             LLAMA_LOG_ERROR("llama_dna::print_stats: layer %3d: %" PRIu64 " tokens predicted, active = %.1f%%, per token: observe %.3f ms, route %.3f ms, down %.3f ms\n",
                     L->il, n_tok, 100.0 * (double) L->pred_act.load() / ((double) n_tok * L->n_ff),
@@ -1451,6 +1597,19 @@ llama_dna_stats llama_dna::get_stats() const {
         s.pred_lq += L->pred_lq.load();
         s.pred_hq += L->pred_hq.load();
         s.pred_mu += L->pred_mu.load();
+        if (L->thresh_e > 0.0f) {
+            if (s.thresh_avg == 0.0 && s.thresh_max == 0.0) {
+                s.r_min = s.r_max = L->preserved_e;
+                s.thresh_min = s.thresh_max = (double) L->thresh_e;
+            }
+            s.r_min = std::min(s.r_min, L->preserved_e);
+            s.r_max = std::max(s.r_max, L->preserved_e);
+            s.r_avg += L->preserved_e;
+            s.thresh_min = std::min(s.thresh_min, (double) L->thresh_e);
+            s.thresh_max = std::max(s.thresh_max, (double) L->thresh_e);
+            s.thresh_avg += (double) L->thresh_e;
+            s.n_thresh_solved++;
+        }
         switch (L->phase) {
             case LLAMA_DNA_PHASE_STATS:
                 s.n_phase_stats++;
@@ -1511,6 +1670,11 @@ llama_dna_stats llama_dna::get_stats() const {
         s.act_avg = n > 0 ? sum / n : 0.0;
     }
 
+    if (s.n_thresh_solved > 0) {
+        s.r_avg /= (double) s.n_thresh_solved;
+        s.thresh_avg /= (double) s.n_thresh_solved;
+    }
+
     return s;
 }
 
@@ -1558,6 +1722,11 @@ void llama_dna::print_turn_stats() const {
                     s.pred_hq, 100.0 * (double) s.pred_hq / tot,
                     s.pred_lq, 100.0 * (double) s.pred_lq / tot,
                     s.pred_mu, 100.0 * (double) s.pred_mu / tot);
+        }
+        if (s.n_thresh_solved > 0) {
+            LLAMA_LOG_ERROR("DNP per-expert T: R preserved min %.3f avg %.3f max %.3f, T_e min %.3f avg %.3f max %.3f (%u experts)\n",
+                    s.r_min, s.r_avg, s.r_max,
+                    s.thresh_min, s.thresh_avg, s.thresh_max, s.n_thresh_solved);
         }
     } else {
         LLAMA_LOG_ERROR("DNA on (%d/%d layer/expert states) — calibration %u/%u (stats %d, bias %d, predict %d)\n",

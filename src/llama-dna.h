@@ -65,6 +65,14 @@ struct llama_dna_stats {
     uint64_t pred_lq = 0;
     uint64_t pred_hq = 0;
     uint64_t pred_mu = 0;
+    // per-expert threshold solve (DNP): achieved preserved deviation energy
+    double   r_min = 1.0;
+    double   r_avg = 0.0;
+    double   r_max = 0.0;
+    double   thresh_min = 0.0;
+    double   thresh_avg = 0.0;
+    double   thresh_max = 0.0;
+    uint32_t n_thresh_solved = 0;
 };
 
 // predictor kind: kQuant = re-quantized gate weights in any ggml type with a CPU
@@ -91,7 +99,8 @@ struct llama_dna_params {
     bool     dna_only     = false; // calibrate with the quant predictor and skip inactive neurons (DNA)
     bool     dnp_only     = false; // route from token 0 with a safe threshold, refined online (DNP-only)
     bool     has_dnp_lq   = false; // an LQ model is loaded; combined DNA+DNP when dna_only too
-    float    dnp_safe_T   = 2.0f;  // DNP-only: initial dead-zone threshold (conservative), refined online
+    float    dnp_safe_T   = 0.3f;  // DNP-only seed threshold (imatrix Q5/IQ3 sweep best, flat 0.2-1.0)
+    float    dnp_r_target = 0.95f; // preserved deviation energy target per expert/layer; 0 = off (use global T)
     uint32_t dnp_wait     = 1;     // DNP-only HQ-first latch: consecutive inactive tokens before LQ
     float    thresh     = 0.5f;  // dead zone half-width, in units of mean |g~| or per-neuron std (see zmode)
     uint32_t n_calib    = 256;   // calibration tokens per phase (calibration runs on the first tokens of inference)
@@ -105,7 +114,7 @@ struct llama_dna_params {
     enum llama_dna_pred_kind pred_kind = LLAMA_DNA_PRED_QUANT;
     enum ggml_type           pred_type = GGML_TYPE_IQ4_XS; // quant predictor type
 
-    // env: LLAMA_DNA_T, LLAMA_DNA_CALIB, LLAMA_DNA_MIN_ACTIVE, LLAMA_DNA_ZMODE, LLAMA_DNA_MAX_BATCH, LLAMA_DNA_VERBOSE, LLAMA_DNA_PRED, LLAMA_DNP_SKIP_UP_LQ, LLAMA_DNP_T, LLAMA_DNP_WAIT
+    // env: LLAMA_DNA_T, LLAMA_DNA_CALIB, LLAMA_DNA_MIN_ACTIVE, LLAMA_DNA_ZMODE, LLAMA_DNA_MAX_BATCH, LLAMA_DNA_VERBOSE, LLAMA_DNA_PRED, LLAMA_DNP_SKIP_UP_LQ, LLAMA_DNP_T, LLAMA_DNP_WAIT, LLAMA_DNP_R
     static llama_dna_params from_env();
 
     // select the predictor by name (ggml type name); throws std::runtime_error on unknown names

@@ -41,14 +41,20 @@ but differ in *when* a neuron decision is trusted:
   - `zmode 1`: `band[i] = LLAMA_DNP_T * sd_est[i]` (floored)
   Inactive neurons use the LQ `gate`/`up` rows; there is no `mu` (no BIAS
   phase), so `LLAMA_DNP_SKIP_UP_LQ` has no effect and `mu` is never read.
-  **End state (planned):** the global safe threshold is only a seed — each
-  expert gets its own `T_e` optimized for **preserved deviation energy**
-  (`R_e(T_e) = Σ_active dev² / Σ_all dev² >= R_target`,
-  `dev = g~ - med_est`; see [DNP.md](DNP.md) *Per-expert thresholds*).
-  DNP-only refines `T_e` online from the Welford sums
-  (`E[dev²] ≈ sd_est[i]² + (mean[i] - med_est[i])²`); combined mode solves
-  `T_e` at calibration finalize. Until that lands, the global
-  `LLAMA_DNP_T` / `LLAMA_DNA_T` remains in force.
+  **Per-expert thresholds (implemented, not needed in practice):** a
+  **single global `T` is sufficient** — on the imatrix Q5/IQ3 pair the
+  global-T curve (0.2–1.0) and the per-expert preserved-deviation-energy
+  solve (`R_e(T_e) = Σ_active dev² / Σ_all dev² >= R_target`,
+  `dev = g~ - med_est`; see [DNP.md](DNP.md) *Per-expert thresholds*) are
+  both flat, and the remaining ~+10% PPL is bulk LQ error, not threshold
+  misallocation. `LLAMA_DNP_T` defaults to **0.3** (best measured,
+  middle of the flat region). `LLAMA_DNP_R` (default **0.95**, `0` = off)
+  enables the per-expert solve: DNP-only refines `T_e` online at
+  milestones from the Welford sums via a Gaussian tail-energy model
+  (`E[dev²] ≈ sd_est[i]²`, tail fraction `2·(a·φ(a) + Q(a))`); combined
+  mode solves `T_e` at calibration finalize against the empirical
+  `res_est` reservoir. Per-expert `T_e`/`R_e` are logged in `print_stats`
+  and aggregated in the `DNP per-expert T:` line.
 - **DNA+DNP (combined)** (`--dna --dnp-lq <PATH>`): DNP is used from the
   first token, so it begins as in DNP-only mode. DNA calibrates first
   before it influences the decisions (dense HQ + observers, exactly like 
@@ -73,7 +79,8 @@ gates: DNP-only routes from token 0, DNA/combined only in `PREDICT`.
 
 - `--dnp-lq <PATH>` loads the LQ GGUF with mmap and no repacking. **Without** `--dna` this is DNP-only mode; **with** `--dna` it is combined DNA+DNP (calibrate first, then route). See [Modes](#modes-dna-only-dnp-only-dnadnp).
 - DNP (both modes) automatically uses the full HQ down projection and limits routing to single-token batches. In combined mode calibration still observes the normal dense HQ path; in DNP-only mode there is no calibration — layers route from token 0 with the safe threshold and refine it online.
-- `LLAMA_DNP_T` (default `2.0`) is the DNP-only safe threshold; it is refined online from observed LQ gate estimates (see Modes).
+- `LLAMA_DNP_T` (default `0.3`) is the DNP-only seed threshold; it is refined online from observed LQ gate estimates (see Modes).
+- `LLAMA_DNP_R` (default `0.95`, `0` = off) is the per-expert preserved-deviation-energy target; when set, each expert's `T_e` is solved to hit it (Gaussian model online in DNP-only, empirical reservoir in combined mode).
 - `LLAMA_DNP_WAIT` (default `1`) is the DNP-only HQ-first latch: consecutive inactive tokens a neuron must show before flipping HQ → LQ. `1` = latch on the first inactive token (this token still uses HQ `gate`, LQ `up`); larger values keep borderline neurons in HQ longer.
 - `LLAMA_DNP_SKIP_UP_LQ=1` (combined mode only) substitutes the calibrated `mu[i]` for inactive LQ up projections; the default (`0`) computes LQ up for every inactive neuron. Ignored in DNP-only mode (no `mu` exists).
 - LQ layer tensors are paired by layer and shape. Unsupported or non-host tensors are logged and use the ordinary dense FFN fallback.
@@ -253,5 +260,8 @@ ctest --test-dir build -R '^test-dnp-(proof|skip-up-lq)$' --output-on-failure
    - Note: `llama-perplexity` defaults to `-ub 512`, which triggers the `n_tokens > 1` dense fallback in Stage 1. Use `-ub 1` when measuring Stage 1 perplexity, or evaluate decode-token KL/PPL.
    - Sweep `LLAMA_DNP_T` in `{0.5, 1.0, 2.0, 4.0}` and `LLAMA_DNA_ZMODE` in `{0, 1}` in **DNP-only** mode (`--dnp-lq` without `--dna`), and pick the smallest safe threshold whose PPL stays within tolerance of dense. Run the same sweep in **combined** mode (`--dna --dnp-lq`, sweeping `LLAMA_DNA_T`) and compare quality/LQ-fraction; compare `LLAMA_DNP_SKIP_UP_LQ=0` vs `1` in combined mode only.
    - **LQ quant quality first:** produce the LQ GGUF with an imatrix from the 16-bit source (never double-quantize an already-quantized GGUF); sweeps without imatrix understate DNP (plain-Q2_K knee on granite-3.1-1b-a400m: 2.4% HQ rescues most of T=4→2, but 56% HQ still costs +11.9% PPL).
-   - Record `corr(g_HQ, g_LQ)` from combined-mode calibration logs, active %, the `DNP use:` HQ/LQ/mu split, perplexity, and generation `tokens/s` vs dense HQ (`-t 4` and `-t 10` on Ook). Once per-expert `T_e` lands, sweep `R_target` (preserved deviation energy, start 0.90–0.95) instead of a global `T`, and plot PPL vs HQ share at fixed `R_e`.
+   - Record `corr(g_HQ, g_LQ)` from combined-mode calibration logs, active %, the `DNP use:` HQ/LQ/mu split, perplexity, and generation `tokens/s` vs dense HQ (`-t 4` and `-t 10` on Ook).
+   - **Global T is sufficient (measured):** on the imatrix Q5/IQ3 pair, global-T (0.2–1.0) and per-expert preserved-deviation-energy (`R_target` 0.80–0.99) sweeps are both flat; default **`LLAMA_DNP_T = 0.3`**. Only revisit per-expert `T_e` if a future pair shows a non-flat global curve. Measured results (WikiText-2, 4×512, `-b 512 -t 4 --fit off -ub 1`, DNP-only; dense HQ `Q5_K_M` PPL 8.6366, dense LQ `IQ3_XXS` PPL 11.2181):
+     - global T: 0.2→9.4984 (3.1% HQ), **0.3→9.4356 (2.6%)**, 0.4→9.5102 (2.3%), 0.5→9.5226 (2.2%), 0.6→9.5607 (2.1%), 0.8→9.5368 (1.9%), 1.0→9.4933 (1.9%)
+     - per-expert R: 0.80→9.4928 (1.8% HQ, med `T_e` 0.944), 0.85→9.4891 (1.9%, 0.834), 0.90→9.5299 (2.0%, 0.711), 0.95→9.5060 (2.1%, 0.549), 0.97→9.5398 (2.2%, 0.456), 0.99→9.4700 (2.6%, 0.311); R=0 control (global T=0.3) → 9.4356 (2.6%)
 4. **Mode regression checks:** DNA-only (`--dna`) must behave exactly as before (calibration, then `mu` skip, no LQ); DNP-only (`--dnp-lq` alone) must route from token 0 (safe default = all-HQ, then online refinement) with `DNP use:` counters moving; combined (`--dna --dnp-lq`) must stay dense during calibration and only start LQ routing in `PREDICT`.

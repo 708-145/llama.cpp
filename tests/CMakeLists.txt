@@ -466,9 +466,9 @@ set_tests_properties(test-dna-context-phase PROPERTIES ENVIRONMENT "LLAMA_DNA_CA
 llama_test(test-llama-archs NAME test-dna-nodown LABEL "behavior" ARGS --dna-nodown-test)
 set_tests_properties(test-dna-nodown PROPERTIES ENVIRONMENT "LLAMA_DNA_CALIB=2")
 llama_test(test-llama-archs NAME test-dnp-proof LABEL "behavior" ARGS --dnp-proof-test)
-set_tests_properties(test-dnp-proof PROPERTIES ENVIRONMENT "LLAMA_DNA_CALIB=2;LLAMA_DNA_T=1000;LLAMA_DNP_SKIP_UP_LQ=0")
+set_tests_properties(test-dnp-proof PROPERTIES ENVIRONMENT "LLAMA_DNA_CALIB=2;LLAMA_DNA_T=1000;LLAMA_DNP_SKIP_UP_LQ=0;LLAMA_DNP_R=0")
 llama_test(test-llama-archs NAME test-dnp-skip-up-lq LABEL "behavior" ARGS --dnp-proof-test)
-set_tests_properties(test-dnp-skip-up-lq PROPERTIES ENVIRONMENT "LLAMA_DNA_CALIB=2;LLAMA_DNA_T=1000;LLAMA_DNP_SKIP_UP_LQ=1")
+set_tests_properties(test-dnp-skip-up-lq PROPERTIES ENVIRONMENT "LLAMA_DNA_CALIB=2;LLAMA_DNA_T=1000;LLAMA_DNP_SKIP_UP_LQ=1;LLAMA_DNP_R=0")
 llama_test(test-llama-archs NAME test-measure LABEL "behavior" ARGS --measure-test)
 
 if (NOT LLAMA_USE_SYSTEM_GGML)
