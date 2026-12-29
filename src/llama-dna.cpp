@@ -117,6 +117,10 @@ struct llama_dna_layer {
     // per-expert threshold solve (preserved deviation energy)
     float  thresh_e   = 0.0f; // solved T_e (band = thresh_e * unit); 0 = use global
     double preserved_e = 1.0; // achieved R_e at thresh_e
+    // per-neuron affine gate correction g ≈ a*g~ + b (fitted in combined
+    // finalize_stats from paired sums; empty = identity). Applied to LQ gate
+    // estimates in the DNP route paths before decision + silu magnitude.
+    std::vector<float> gate_corr_a, gate_corr_b;
     // DNP-only HQ-first latch: consecutive tokens with |ge - med| < band
     // before a neuron flips HQ -> LQ (0 = already latched/inactive,
     // >= dnp_wait = latched). Reset to 0 on the first active token.
@@ -458,11 +462,14 @@ static size_t llama_dna_pred_bytes(const llama_dna_layer & L) {
 
 // DNP-only HQ-first latch helper: the LQ gate estimate ge for neuron i
 // (affine terms applied). Threads own disjoint neuron ranges.
-static inline void llama_dna_inactive_run_touch(llama_dna_layer & L, int64_t i, float ge) {
+static inline void llama_dna_inactive_run_touch(llama_dna_layer & L, int64_t i, float ge, float corr_a = 1.0f, float corr_b = 0.0f) {
     if (L.dnp_inactive_run.empty()) {
         return;
     }
-    const bool inactive = fabsf(ge - L.med_est[(size_t) i]) < L.band[(size_t) i];
+    // test in corrected units: med/band are raw g~ units, transform them
+    const float med_c  = corr_a * L.med_est[(size_t) i] + corr_b;
+    const float band_c = fabsf(corr_a) * L.band[(size_t) i];
+    const bool inactive = fabsf(corr_a * ge + corr_b - med_c) < band_c;
     uint16_t & run = L.dnp_inactive_run[(size_t) i];
     if (inactive) {
         run = run < 0xFFFF ? (uint16_t) (run + 1) : run;
@@ -602,6 +609,7 @@ static void llama_dna_finalize_stats(llama_dna_layer & L) {
     L.m_est = (float) (acc_abs_ge / (nt * L.n_ff));
 
     double sum_bias = 0.0, sum_sd = 0.0, sum_sd_est = 0.0, sum_corr = 0.0;
+    double sum_a_ols = 0.0, sum_resid = 0.0, sum_disagree = 0.0;
     int n_corr = 0;
     for (int64_t i = 0; i < L.n_ff; ++i) {
         const float  med    = llama_dna_median(L.res.data() + i*R, n);
@@ -614,9 +622,37 @@ static void llama_dna_finalize_stats(llama_dna_layer & L) {
         const double sd_est  = sqrt(var_ge);
 
         if (sd > 0.0 && sd_est > 0.0) {
-            sum_corr += (L.sum_gge[i] / nt - mean_g*mean_ge) / (sd*sd_est);
+            const double cov = L.sum_gge[i] / nt - mean_g*mean_ge;
+            const double corr = cov / (sd*sd_est);
+            sum_corr += corr;
             n_corr++;
             sum_bias += fabs(med) / sd;
+            // per-neuron affine fit g ≈ a*g~ + b: residual ratio sqrt(1-corr^2)
+            // (1-corr^2 = fraction of g variance NOT explained by any affine
+            // rescaling of the LQ estimate; corr itself captures direction)
+            const double a_ols = cov / std::max(var_ge, 1e-30);
+            sum_a_ols += a_ols;
+            sum_resid += sqrt(std::max(0.0, 1.0 - corr*corr));
+            // routing disagreement: both reservoirs use the same salt sequence
+            // (2i / 2i+1 with the same k), so slot t holds paired (g, g~)
+            // samples. Count dead-zone disagreement with per-signal bands:
+            // band_g = thresh*sd (or *m_est), band_e = thresh*sd_est (or *m_est).
+            if (n > 0) {
+                const float * rg  = L.res.data()     + i*R;
+                const float * rge = L.res_est.data() + i*R;
+                const double med_e = llama_dna_median(L.res_est.data() + i*R, n);
+                const double band_g = L.params->zmode ? L.params->thresh * sd
+                                                      : L.params->thresh * L.m_est;
+                const double band_e = L.params->zmode ? L.params->thresh * sd_est
+                                                      : L.params->thresh * L.m_est;
+                long disagree = 0;
+                for (int t = 0; t < n; ++t) {
+                    const bool ag = fabs((double) rg[t]  - (double) med)  >= band_g;
+                    const bool ae = fabs((double) rge[t] - med_e)         >= band_e;
+                    disagree += (ag != ae);
+                }
+                sum_disagree += (double) disagree / (double) n;
+            }
         }
         sum_sd     += sd;
         sum_sd_est += sd_est;
@@ -627,16 +663,40 @@ static void llama_dna_finalize_stats(llama_dna_layer & L) {
         } else {
             L.band[i] = L.params->thresh * L.m_est;
         }
+        // per-neuron affine gate correction from the paired sums:
+        // g ≈ a*g~ + b with a = cov/var(g~), b = mean_g - a*mean_ge.
+        // Shrunk toward identity for noisy neurons (small var_ge / few tokens).
+        if (L.is_dnp) {
+            if (L.gate_corr_a.empty()) {
+                L.gate_corr_a.assign((size_t) L.n_ff, 1.0f);
+                L.gate_corr_b.assign((size_t) L.n_ff, 0.0f);
+            }
+            const double cov = L.sum_gge[i] / nt - mean_g*mean_ge;
+            double a = var_ge > 1e-12 ? cov / var_ge : 1.0;
+            double b = mean_g - a * mean_ge;
+            // shrink: weight w = nt/(nt+16) toward identity (a=1, b=0)
+            const double w = nt / (nt + 16.0);
+            a = 1.0 + w * (a - 1.0);
+            b = w * b;
+            // clamp to sane ranges (ablation found a≈0.88 typical)
+            a = std::min(4.0, std::max(0.25, a));
+            L.gate_corr_a[(size_t) i] = (float) a;
+            L.gate_corr_b[(size_t) i] = (float) b;
+        }
     }
 
     if (L.is_moe) {
-        LLAMA_LOG_ERROR("%s: layer %3d expert %d: stats over %u tokens: |med|/sd = %.2f, sd = %.3f, sd_est = %.3f, mean |g~| = %.3f, corr(g, g~) = %.3f\n",
+        LLAMA_LOG_ERROR("%s: layer %3d expert %d: stats over %u tokens: |med|/sd = %.2f, sd = %.3f, sd_est = %.3f, mean |g~| = %.3f, corr(g, g~) = %.3f, a_ols = %.3f, resid = %.3f, disagree = %.3f\n",
                 __func__, L.il, L.expert, L.n_tok, sum_bias / std::max(1, n_corr),
-                sum_sd / L.n_ff, sum_sd_est / L.n_ff, L.m_est, sum_corr / std::max(1, n_corr));
+                sum_sd / L.n_ff, sum_sd_est / L.n_ff, L.m_est, sum_corr / std::max(1, n_corr),
+                sum_a_ols / std::max(1, n_corr), sum_resid / std::max(1, n_corr),
+                sum_disagree / std::max(1, n_corr));
     } else {
-        LLAMA_LOG_ERROR("%s: layer %3d: stats over %u tokens: |med|/sd = %.2f, sd = %.3f, sd_est = %.3f, mean |g~| = %.3f, corr(g, g~) = %.3f\n",
+        LLAMA_LOG_ERROR("%s: layer %3d: stats over %u tokens: |med|/sd = %.2f, sd = %.3f, sd_est = %.3f, mean |g~| = %.3f, corr(g, g~) = %.3f, a_ols = %.3f, resid = %.3f, disagree = %.3f\n",
                 __func__, L.il, L.n_tok, sum_bias / std::max(1, n_corr), sum_sd / L.n_ff,
-                sum_sd_est / L.n_ff, L.m_est, sum_corr / std::max(1, n_corr));
+                sum_sd_est / L.n_ff, L.m_est, sum_corr / std::max(1, n_corr),
+                sum_a_ols / std::max(1, n_corr), sum_resid / std::max(1, n_corr),
+                sum_disagree / std::max(1, n_corr));
     }
 
     // Combined DNA+DNP with an R target: solve a per-expert band scale so
@@ -902,6 +962,7 @@ llama_dna_params llama_dna_params::from_env() {
     { const int w = llama_dna_env_int("LLAMA_DNP_WAIT", (int) p.dnp_wait); p.dnp_wait = w > 0 ? (uint32_t) w : 1; }
     if (const char * v = getenv("LLAMA_DNP_CALIB_SAVE")) { p.calib_save = v; }
     if (const char * v = getenv("LLAMA_DNP_CALIB_LOAD")) { p.calib_load = v; }
+    p.ablate = llama_dna_env_int("LLAMA_DNP_ABLATE", p.ablate);
     if (const char * v = getenv("LLAMA_DNA_PRED"); v && *v) {
         p.set_pred_from_name(v);
     }
@@ -1276,6 +1337,7 @@ struct dna_calib_rec {
     uint32_t phase = 0, n_tok = 0, dnp_refine_n = 0, n_tok_at_refine = 0;
     uint8_t dnp_refined = 0;
     std::vector<float> med_est, band, mu;
+    std::vector<float> gate_corr_a, gate_corr_b;
     std::vector<double> w_sum, w_sum2;
     std::vector<uint8_t> active_prev;
     std::vector<uint16_t> dnp_inactive_run;
@@ -1350,6 +1412,10 @@ llama_dna_calib_records(const std::string & path) {
                 ok = dna_calib_read_vec(in, rec.active_prev, (size_t) n_ff) &&
                      dna_calib_read_vec(in, rec.dnp_inactive_run, (size_t) n_ff);
             }
+            if (ok && (flags & 16u)) {
+                ok = dna_calib_read_vec(in, rec.gate_corr_a, (size_t) n_ff) &&
+                     dna_calib_read_vec(in, rec.gate_corr_b, (size_t) n_ff);
+            }
             if (!ok) break;
             g_calib_cache[{ il, expert }] = std::move(rec);
         }
@@ -1385,6 +1451,8 @@ void llama_dna::save_calibration() const {
         const bool has_mu = (int64_t) L->mu.size() == L->n_ff && !L->mu.empty();
         const bool has_w = (int64_t) L->w_sum.size() == L->n_ff && !L->w_sum.empty();
         const bool has_act = (int64_t) L->active_prev.size() == L->n_ff && !L->active_prev.empty();
+        const bool has_corr = (int64_t) L->gate_corr_a.size() == L->n_ff && !L->gate_corr_a.empty() &&
+                              (int64_t) L->gate_corr_b.size() == L->n_ff;
         const bool refined = L->dnp_refined || L->thresh_e != 0.0f ||
                              L->phase == LLAMA_DNA_PHASE_PREDICT;
         if (!refined && !has_mb && !has_w) {
@@ -1395,6 +1463,7 @@ void llama_dna::save_calibration() const {
         if (has_mu) flags |= 2u;
         if (has_w) flags |= 4u;
         if (has_act) flags |= 8u;
+        if (has_corr) flags |= 16u;
         const int32_t il = L->il;
         const int32_t expert = L->is_moe ? L->expert : -1;
         dna_calib_write(out, il);
@@ -1431,6 +1500,10 @@ void llama_dna::save_calibration() const {
                 runs = L->dnp_inactive_run;
             }
             dna_calib_write_vec(out, runs);
+        }
+        if (flags & 16u) {
+            dna_calib_write_vec(out, L->gate_corr_a);
+            dna_calib_write_vec(out, L->gate_corr_b);
         }
         n_saved++;
     };
@@ -1482,6 +1555,10 @@ void llama_dna::load_calibration_for(llama_dna_layer & L) {
     if (rec.flags & 8u) {
         L.active_prev = rec.active_prev;
         L.dnp_inactive_run = rec.dnp_inactive_run;
+    }
+    if (rec.flags & 16u) {
+        L.gate_corr_a = rec.gate_corr_a;
+        L.gate_corr_b = rec.gate_corr_b;
     }
     L.m_est = rec.m_est;
     L.thresh_e = rec.thresh_e;
@@ -2125,13 +2202,84 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
                     }
                     ge *= L.gate_s;
                 }
-                llama_dna_inactive_run_touch(L, i, ge);
+                // per-neuron affine gate correction (fitted in combined
+                // finalize_stats; empty = identity). The latch test below
+                // transforms med/band into corrected units, so Welford sums
+                // (raw g~) and the decision stay consistent.
+                const float corr_a = (!gate_hq && !L.gate_corr_a.empty()) ? L.gate_corr_a[(size_t) i] : 1.0f;
+                const float corr_b = (!gate_hq && !L.gate_corr_b.empty()) ? L.gate_corr_b[(size_t) i] : 0.0f;
+                llama_dna_inactive_run_touch(L, i, ge, corr_a, corr_b);
                 L.w_sum[(size_t) i]  += (double) ge;
                 L.w_sum2[(size_t) i] += (double) ge * (double) ge;
+                if (corr_a != 1.0f || corr_b != 0.0f) {
+                    ge = corr_a * ge + corr_b;
+                    g  = ge; // gate was LQ in this branch
+                }
                 const bool latched_lq = !was_active ||
                     (L.dnp_inactive_run[(size_t) i] >= L.params->dnp_wait &&
                      L.dnp_inactive_run[(size_t) i] > 0);
                 is_active = !latched_lq;
+                // Ablation diagnostics (LLAMA_DNP_ABLATE, DNP-only): adjust
+                // only the decision/magnitude used below; Welford sums and
+                // latch state above stay untouched so runs stay comparable.
+                switch (L.params->ablate) {
+                    case 1: { // oracle_route: HQ gate decides, LQ magnitudes where inactive
+                        float ghq = g;
+                        if (!gate_hq) {
+                            ghq = 0.0f;
+                            L.vec_dot_gate((int) L.n_embd, &ghq, 0,
+                                    (const char *) L.gate->data + (size_t) i * L.gate->nb[1], 0,
+                                    (const char *) xq_gate_hq, 0, 1);
+                            if (!L.gate_b.empty()) { ghq += L.gate_b[(size_t) i]; }
+                            ghq *= L.gate_s;
+                        }
+                        is_active = fabsf(ghq - L.med_est[(size_t) i]) >= L.band[(size_t) i];
+                        break;
+                    }
+                    case 2: // hq_gate_active: HQ gate magnitude when active
+                        if (is_active && !gate_hq) {
+                            float ghq = 0.0f;
+                            L.vec_dot_gate((int) L.n_embd, &ghq, 0,
+                                    (const char *) L.gate->data + (size_t) i * L.gate->nb[1], 0,
+                                    (const char *) xq_gate_hq, 0, 1);
+                            if (!L.gate_b.empty()) { ghq += L.gate_b[(size_t) i]; }
+                            ghq *= L.gate_s;
+                            g = ghq;
+                        }
+                        break;
+                    case 4: // hq_gate_inactive: HQ gate magnitude when inactive (LQ up)
+                        if (!is_active && !gate_hq) {
+                            float ghq = 0.0f;
+                            L.vec_dot_gate((int) L.n_embd, &ghq, 0,
+                                    (const char *) L.gate->data + (size_t) i * L.gate->nb[1], 0,
+                                    (const char *) xq_gate_hq, 0, 1);
+                            if (!L.gate_b.empty()) { ghq += L.gate_b[(size_t) i]; }
+                            ghq *= L.gate_s;
+                            g = ghq;
+                        }
+                        break;
+                    case 5: { // borderline_hq_recompute: HQ gate dot only when
+                              // |ge-med| is within [0.5, 1.5]x band (decision
+                              // uncertain); counted in n_hq below via re-count.
+                        const double dev = fabs((double) ge - (double) L.med_est[(size_t) i]);
+                        const double bd  = (double) L.band[(size_t) i];
+                        if (bd > 0.0 && dev >= 0.5 * bd && dev <= 1.5 * bd && !gate_hq) {
+                            float ghq = 0.0f;
+                            L.vec_dot_gate((int) L.n_embd, &ghq, 0,
+                                    (const char *) L.gate->data + (size_t) i * L.gate->nb[1], 0,
+                                    (const char *) xq_gate_hq, 0, 1);
+                            if (!L.gate_b.empty()) { ghq += L.gate_b[(size_t) i]; }
+                            ghq *= L.gate_s;
+                            g = ghq;
+                            n_hq++; // honest accounting for the extra HQ dot
+                            // decision from the exact HQ value (no latch override)
+                            is_active = fabsf(ghq - L.med_est[(size_t) i]) >= L.band[(size_t) i];
+                        }
+                        break;
+                    }
+                    default:
+                        break; // 0=off, 3=hq_up_inactive (handled at up selection)
+                }
             } else {
                 is_active = fabsf(g - L.med_est[(size_t) i]) >= L.band[(size_t) i];
             }
@@ -2143,14 +2291,15 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
             }
 
             float u = 0.0f;
-            const char * urow = is_active ?
+            const bool up_hq = is_active || (L.params->dnp_only && L.params->ablate == 3);
+            const char * urow = up_hq ?
                 (const char *) L.up->data + (size_t) i * L.up->nb[1] :
                 llama_dna_lq_row(L, false, i);
-            n_hq += is_active;
-            n_lq += !is_active;
-            (is_active ? L.vec_dot_up : L.vec_dot_up_lq)(
+            n_hq += up_hq;
+            n_lq += !up_hq;
+            (up_hq ? L.vec_dot_up : L.vec_dot_up_lq)(
                     (int) L.n_embd, &u, 0, urow, 0,
-                    is_active ? (const char *) xq_up_hq : (const char *) xq_up_lq, 0, 1);
+                    up_hq ? (const char *) xq_up_hq : (const char *) xq_up_lq, 0, 1);
             if (!L.up_b.empty()) {
                 u += L.up_b[(size_t) i];
             }
@@ -2548,13 +2697,72 @@ void llama_dna::op_expert_route(ggml_tensor * dst, int ith, int nth, void * user
                             }
                             ge *= L->gate_s;
                         }
-                        llama_dna_inactive_run_touch(*L, i, ge);
+                        const float corr_a = (!gate_hq && !L->gate_corr_a.empty()) ? L->gate_corr_a[(size_t) i] : 1.0f;
+                        const float corr_b = (!gate_hq && !L->gate_corr_b.empty()) ? L->gate_corr_b[(size_t) i] : 0.0f;
+                        llama_dna_inactive_run_touch(*L, i, ge, corr_a, corr_b);
                         L->w_sum[(size_t) i]  += (double) ge;
                         L->w_sum2[(size_t) i] += (double) ge * (double) ge;
+                        // per-neuron affine gate correction (see op_route)
+                        if (corr_a != 1.0f || corr_b != 0.0f) {
+                            ge = corr_a * ge + corr_b;
+                            g  = ge;
+                        }
                         const bool latched_lq = !was_active ||
                             (L->dnp_inactive_run[(size_t) i] >= L->params->dnp_wait &&
                              L->dnp_inactive_run[(size_t) i] > 0);
                         is_active = !latched_lq;
+                        // Ablation diagnostics, see op_route.
+                        switch (L->params->ablate) {
+                            case 1: {
+                                float ghq = g;
+                                if (!gate_hq) {
+                                    ghq = 0.0f;
+                                    L->vec_dot_gate((int) L->n_embd, &ghq, 0,
+                                            grow_hq, 0, (const char *) xq_gate_hq, 0, 1);
+                                    if (!L->gate_b.empty()) { ghq += L->gate_b[(size_t) i]; }
+                                    ghq *= L->gate_s;
+                                }
+                                is_active = fabsf(ghq - L->med_est[(size_t) i]) >= L->band[(size_t) i];
+                                break;
+                            }
+                            case 2:
+                                if (is_active && !gate_hq) {
+                                    float ghq = 0.0f;
+                                    L->vec_dot_gate((int) L->n_embd, &ghq, 0,
+                                            grow_hq, 0, (const char *) xq_gate_hq, 0, 1);
+                                    if (!L->gate_b.empty()) { ghq += L->gate_b[(size_t) i]; }
+                                    ghq *= L->gate_s;
+                                    g = ghq;
+                                }
+                                break;
+                            case 4:
+                                if (!is_active && !gate_hq) {
+                                    float ghq = 0.0f;
+                                    L->vec_dot_gate((int) L->n_embd, &ghq, 0,
+                                            grow_hq, 0, (const char *) xq_gate_hq, 0, 1);
+                                    if (!L->gate_b.empty()) { ghq += L->gate_b[(size_t) i]; }
+                                    ghq *= L->gate_s;
+                                    g = ghq;
+                                }
+                                break;
+                            case 5: {
+                                const double dev = fabs((double) ge - (double) L->med_est[(size_t) i]);
+                                const double bd  = (double) L->band[(size_t) i];
+                                if (bd > 0.0 && dev >= 0.5 * bd && dev <= 1.5 * bd && !gate_hq) {
+                                    float ghq = 0.0f;
+                                    L->vec_dot_gate((int) L->n_embd, &ghq, 0, grow_hq, 0,
+                                                    (const char *) xq_gate_hq, 0, 1);
+                                    if (!L->gate_b.empty()) { ghq += L->gate_b[(size_t) i]; }
+                                    ghq *= L->gate_s;
+                                    g = ghq;
+                                    n_hq++;
+                                    is_active = fabsf(ghq - L->med_est[(size_t) i]) >= L->band[(size_t) i];
+                                }
+                                break;
+                            }
+                            default:
+                                break;
+                        }
                     } else {
                         is_active = fabsf(g - L->med_est[(size_t) i]) >= L->band[(size_t) i];
                     }
@@ -2568,13 +2776,14 @@ void llama_dna::op_expert_route(ggml_tensor * dst, int ith, int nth, void * user
                     const int64_t up_row_hq = L->gate_up_exps ? n_ff + i : i;
                     const char * urow_hq = (const char *) up->data +
                         (size_t) e * up->nb[2] + (size_t) up_row_hq * up->nb[1];
-                    const char * urow = is_active ? urow_hq : llama_dna_lq_row(*L, false, i);
-                    n_hq += is_active;
-                    n_lq += !is_active;
+                    const bool up_hq = is_active || (L->params->dnp_only && L->params->ablate == 3);
+                    const char * urow = up_hq ? urow_hq : llama_dna_lq_row(*L, false, i);
+                    n_hq += up_hq;
+                    n_lq += !up_hq;
                     float u = 0.0f;
-                    (is_active ? L->vec_dot_up : L->vec_dot_up_lq)(
+                    (up_hq ? L->vec_dot_up : L->vec_dot_up_lq)(
                             (int) L->n_embd, &u, 0, urow, 0,
-                            is_active ? (const char *) xq_up_hq : (const char *) xq_up_lq, 0, 1);
+                            up_hq ? (const char *) xq_up_hq : (const char *) xq_up_lq, 0, 1);
                     if (!L->up_b.empty()) {
                         u += L->up_b[(size_t) i];
                     }

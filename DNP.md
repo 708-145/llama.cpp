@@ -230,6 +230,56 @@ Implementation notes (implemented; `LLAMA_DNP_R`, default 0.95, `0` = off):
 
 ---
 
+## Ablation diagnostics: why is the LQ a bad predictor? (Qwen4-35B-A3B-UD)
+
+Measured on `ook` (WikiText-2, 4×512, `-b 512 -t 10 --fit off -ub 1`,
+DNP-only with loaded calibration `qwen35.calib`, T=0.3 seed; HQ=`Q4_K_XL`
+dense PPL **5.7229**, LQ=`IQ1_S` dense PPL **6.4862**, DNP baseline
+**6.4906** @ 1.07% HQ). Ablations via `LLAMA_DNP_ABLATE` replace exactly
+one LQ ingredient with HQ (diagnostic only):
+
+| Mode | PPL | vs dense HQ | vs dense IQ1 | HQ share |
+|---|---:|---:|---:|---:|
+| baseline (ablate=0) | 6.4906 | +13.4% | +0.07% | 1.07% |
+| 1 oracle_route (HQ gate decides) | **5.9059** | +3.2% | **−8.9%** | 60.9% |
+| 2 hq_gate_active (HQ gate magnitude if active) | 6.4906 | +13.4% | +0.07% | 1.07% |
+| 3 hq_up_inactive (HQ up if inactive) | 6.1971 | +8.3% | −4.5% | 50.6% |
+| 4 hq_gate_inactive (HQ gate magnitude if inactive) | 6.0431 | +5.6% | −6.8% | 1.06%* |
+| combined (`--dna --dnp-lq`, CALIB=16) | 5.6659 | −1.0% | −12.7% | — |
+
+\* mode 4's extra HQ gate dots are currently uncounted in `pred_hq`
+(true HQ gate work ≈97% of gate evals); mode 5 (below) counts honestly.
+
+Paired gate diagnostics (combined-mode STATS, 4,950 experts):
+`corr(g, g̃)` mean **0.914** (p10 0.890, p90 0.942), OLS slope `a`
+mean **0.883** (≈12% scale bias), affine residual `sqrt(1−corr²)` mean
+**0.378**, dead-zone disagreement mean **14.1%**.
+
+Interpretation:
+
+- **Routing is the biggest lever**: oracle routing alone recovers ~76%
+  of the DNP→dense-HQ gap. Active-neuron gate magnitude is irrelevant
+  (mode 2 = baseline exactly).
+- **Inactive gate magnitude is second**: mode 4 recovers most of the
+  rest at (uncounted) full HQ gate cost.
+- **Up error matters too** (mode 3: −4.5% vs IQ1), but at ~50% HQ share.
+- IQ1_S is **not** "completely off" (corr ≈ 0.91) — it has scale bias
+  (≈0.88×), ~38% unexplained residual RMS, and 14% routing disagreement.
+  Thresholds cannot fix any of these; better LQ estimates can:
+
+Implemented follow-ups:
+
+- **Per-neuron affine gate correction** `ĝ = a·g̃ + b` (fitted in
+  combined `finalize_stats` from paired sums, shrunk toward identity,
+  persisted in the calibration file flag bit 16; applied to LQ gate
+  estimates for decision + `silu` magnitude in both DNP route paths).
+  Attacks the scale bias and part of the routing disagreement for ~free.
+- **Borderline HQ recompute** (`LLAMA_DNP_ABLATE=5`): HQ gate dot only
+  when `|dev|` ∈ [0.5, 1.5]×band (decision uncertain), counted in
+  `pred_hq`. See the sweep for the measured borderline fraction.
+
+---
+
 ## Memory: models larger than RAM, RAM left for other apps
 
 Tested on `ook` (CPU-only, German locale) with HQ=`Q5_K_M` (939 MB) +

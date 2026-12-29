@@ -104,6 +104,7 @@ struct llama_dna_params {
     float    dnp_r_target = 0.95f; // preserved deviation energy target per expert/layer; 0 = off (use global T)
     std::string calib_save;        // LLAMA_DNP_CALIB_SAVE: write refined state here at exit
     std::string calib_load;        // LLAMA_DNP_CALIB_LOAD: read state from here at layer creation
+    int32_t     ablate = 0;        // LLAMA_DNP_ABLATE diagnostics (0=off,1=oracle_route,2=hq_gate_active,3=hq_up_inactive,4=hq_gate_inactive,5=borderline_hq_recompute)
     uint32_t dnp_wait     = 1;     // DNP-only HQ-first latch: consecutive inactive tokens before LQ
     float    thresh     = 0.5f;  // dead zone half-width, in units of mean |g~| or per-neuron std (see zmode)
     uint32_t n_calib    = 256;   // calibration tokens per phase (calibration runs on the first tokens of inference)
@@ -117,7 +118,7 @@ struct llama_dna_params {
     enum llama_dna_pred_kind pred_kind = LLAMA_DNA_PRED_QUANT;
     enum ggml_type           pred_type = GGML_TYPE_IQ4_XS; // quant predictor type
 
-    // env: LLAMA_DNA_T, LLAMA_DNA_CALIB, LLAMA_DNA_MIN_ACTIVE, LLAMA_DNA_ZMODE, LLAMA_DNA_MAX_BATCH, LLAMA_DNA_VERBOSE, LLAMA_DNA_PRED, LLAMA_DNP_SKIP_UP_LQ, LLAMA_DNP_T, LLAMA_DNP_WAIT, LLAMA_DNP_R, LLAMA_DNP_CALIB_SAVE, LLAMA_DNP_CALIB_LOAD
+    // env: LLAMA_DNA_T, LLAMA_DNA_CALIB, LLAMA_DNA_MIN_ACTIVE, LLAMA_DNA_ZMODE, LLAMA_DNA_MAX_BATCH, LLAMA_DNA_VERBOSE, LLAMA_DNA_PRED, LLAMA_DNP_SKIP_UP_LQ, LLAMA_DNP_T, LLAMA_DNP_WAIT, LLAMA_DNP_R, LLAMA_DNP_CALIB_SAVE, LLAMA_DNP_CALIB_LOAD, LLAMA_DNP_ABLATE
     static llama_dna_params from_env();
 
     // select the predictor by name (ggml type name); throws std::runtime_error on unknown names
