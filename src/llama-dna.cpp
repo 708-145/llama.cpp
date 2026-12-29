@@ -12,9 +12,11 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
@@ -898,6 +900,8 @@ llama_dna_params llama_dna_params::from_env() {
     p.dnp_safe_T   = llama_dna_env_float("LLAMA_DNP_T",          p.dnp_safe_T);
     p.dnp_r_target = llama_dna_env_float("LLAMA_DNP_R",          p.dnp_r_target);
     { const int w = llama_dna_env_int("LLAMA_DNP_WAIT", (int) p.dnp_wait); p.dnp_wait = w > 0 ? (uint32_t) w : 1; }
+    if (const char * v = getenv("LLAMA_DNP_CALIB_SAVE")) { p.calib_save = v; }
+    if (const char * v = getenv("LLAMA_DNP_CALIB_LOAD")) { p.calib_load = v; }
     if (const char * v = getenv("LLAMA_DNA_PRED"); v && *v) {
         p.set_pred_from_name(v);
     }
@@ -971,6 +975,7 @@ llama_dna::~llama_dna() {
     if (params.verbose) {
         print_stats();
     }
+    save_calibration();
 }
 
 void llama_dna_init_layer_traits(llama_dna * self, llama_dna_layer & L) {
@@ -994,7 +999,8 @@ void llama_dna_init_layer_traits(llama_dna * self, llama_dna_layer & L) {
         // DNP-only: no calibration phase. Start in PREDICT with the safe
         // default (med = 0, band = 0 => everything HQ via |g - 0| >= 0) and
         // anneal med_est/band online from the per-neuron Welford sums as
-        // routed tokens accumulate.
+        // routed tokens accumulate. A saved calibration (LLAMA_DNP_CALIB_LOAD)
+        // overrides these defaults below.
         L.phase         = LLAMA_DNA_PHASE_PREDICT;
         L.dnp_refined   = false;
         L.dnp_refine_n  = 0;
@@ -1006,6 +1012,9 @@ void llama_dna_init_layer_traits(llama_dna * self, llama_dna_layer & L) {
         L.active_prev.assign(L.n_ff, 1);
         L.dnp_inactive_run.assign(L.n_ff, 0); // HQ-first: latch only after dnp_wait inactive tokens
     }
+
+    // restore persisted calibration (per-layer best-effort; shapes checked)
+    self->load_calibration_for(L);
 }
 
 bool llama_dna::layer_can_route(const llama_dna_layer * L) const {
@@ -1238,6 +1247,253 @@ llama_dna_layer * llama_dna::get_shared_layer(int il,
     // verifies ffn_gate/ffn_up/ffn_down of the layer, which is the shared expert for
     // MoE layers in gemma4/deepseek-style models)
     return get_layer(il, gate, up, down, gate_b, up_b, down_b, gate_s, up_s, down_s, act);
+}
+
+// ---- DNP calibration persistence -------------------------------------
+// Binary format (little-endian, host-native POD):
+//   header: char magic[8] "LLDNPCL1", u32 version=1, u32 flags
+//   per saved layer/expert: i32 il, i32 expert (-1 = dense), i64 n_ff,
+//     i64 n_embd, u32 flags (1 med/band, 2 mu, 4 welford, 8 active/run),
+//     f32 m_est, f32 thresh_e, f64 preserved_e, u32 phase, u32 n_tok,
+//     u32 dnp_refine_n, u32 n_tok_at_refine, u8 dnp_refined, then the
+//     flagged vectors. Never-touched layers are skipped.
+namespace {
+struct dna_calib_key {
+    int32_t il;
+    int32_t expert;
+    bool operator==(const dna_calib_key & o) const { return il == o.il && expert == o.expert; }
+};
+struct dna_calib_key_hash {
+    size_t operator()(const dna_calib_key & k) const {
+        return ((size_t) (uint32_t) k.il << 32) ^ (size_t) (uint32_t) (k.expert + 1);
+    }
+};
+struct dna_calib_rec {
+    int64_t n_ff = 0, n_embd = 0;
+    uint32_t flags = 0;
+    float m_est = 0.0f, thresh_e = 0.0f;
+    double preserved_e = 1.0;
+    uint32_t phase = 0, n_tok = 0, dnp_refine_n = 0, n_tok_at_refine = 0;
+    uint8_t dnp_refined = 0;
+    std::vector<float> med_est, band, mu;
+    std::vector<double> w_sum, w_sum2;
+    std::vector<uint8_t> active_prev;
+    std::vector<uint16_t> dnp_inactive_run;
+};
+std::unordered_map<dna_calib_key, dna_calib_rec, dna_calib_key_hash> g_calib_cache;
+bool g_calib_cache_loaded = false;
+
+template <typename T>
+bool dna_calib_read(std::ifstream & in, T & v) {
+    return (bool) in.read(reinterpret_cast<char *> (&v), sizeof(T));
+}
+template <typename T>
+bool dna_calib_read_vec(std::ifstream & in, std::vector<T> & v, size_t n) {
+    v.assign(n, T{});
+    return n == 0 || (bool) in.read(reinterpret_cast<char *> (v.data()), n * sizeof(T));
+}
+template <typename T>
+void dna_calib_write(std::ofstream & out, const T & v) {
+    out.write(reinterpret_cast<const char *> (&v), sizeof(T));
+}
+template <typename T>
+void dna_calib_write_vec(std::ofstream & out, const std::vector<T> & v) {
+    if (!v.empty()) {
+        out.write(reinterpret_cast<const char *> (v.data()), v.size() * sizeof(T));
+    }
+}
+
+const std::unordered_map<dna_calib_key, dna_calib_rec, dna_calib_key_hash> &
+llama_dna_calib_records(const std::string & path) {
+    static std::string loaded_path;
+    if (!g_calib_cache_loaded || loaded_path != path) {
+        g_calib_cache.clear();
+        g_calib_cache_loaded = true;
+        loaded_path = path;
+        std::ifstream in(path, std::ios::binary);
+        if (!in) {
+            LLAMA_LOG_ERROR("%s: cannot open DNP calibration file '%s'\n", __func__, path.c_str());
+            return g_calib_cache;
+        }
+        char magic[8] = {};
+        uint32_t version = 0, hdr_flags = 0;
+        if (!in.read(magic, 8) || memcmp(magic, "LLDNPCL1", 8) != 0 ||
+            !dna_calib_read(in, version) || version != 1 || !dna_calib_read(in, hdr_flags)) {
+            LLAMA_LOG_ERROR("%s: bad DNP calibration file '%s' (magic/version)\n", __func__, path.c_str());
+            return g_calib_cache;
+        }
+        while (in) {
+            int32_t il = 0, expert = 0;
+            int64_t n_ff = 0, n_embd = 0;
+            uint32_t flags = 0;
+            dna_calib_rec rec;
+            if (!dna_calib_read(in, il)) break;
+            bool ok = dna_calib_read(in, expert) && dna_calib_read(in, n_ff) &&
+                      dna_calib_read(in, n_embd) && dna_calib_read(in, flags);
+            rec.n_ff = n_ff; rec.n_embd = n_embd; rec.flags = flags;
+            ok = ok && dna_calib_read(in, rec.m_est) && dna_calib_read(in, rec.thresh_e) &&
+                 dna_calib_read(in, rec.preserved_e) && dna_calib_read(in, rec.phase) &&
+                 dna_calib_read(in, rec.n_tok) && dna_calib_read(in, rec.dnp_refine_n) &&
+                 dna_calib_read(in, rec.n_tok_at_refine) && dna_calib_read(in, rec.dnp_refined);
+            if (ok && (flags & 1u)) {
+                ok = dna_calib_read_vec(in, rec.med_est, (size_t) n_ff) &&
+                     dna_calib_read_vec(in, rec.band, (size_t) n_ff);
+            }
+            if (ok && (flags & 2u)) {
+                ok = dna_calib_read_vec(in, rec.mu, (size_t) n_ff);
+            }
+            if (ok && (flags & 4u)) {
+                ok = dna_calib_read_vec(in, rec.w_sum, (size_t) n_ff) &&
+                     dna_calib_read_vec(in, rec.w_sum2, (size_t) n_ff);
+            }
+            if (ok && (flags & 8u)) {
+                ok = dna_calib_read_vec(in, rec.active_prev, (size_t) n_ff) &&
+                     dna_calib_read_vec(in, rec.dnp_inactive_run, (size_t) n_ff);
+            }
+            if (!ok) break;
+            g_calib_cache[{ il, expert }] = std::move(rec);
+        }
+        LLAMA_LOG_ERROR("%s: loaded %zu DNP calibration records from '%s'\n",
+                __func__, g_calib_cache.size(), path.c_str());
+    }
+    return g_calib_cache;
+}
+} // namespace
+
+void llama_dna::save_calibration() const {
+    if (params.calib_save.empty()) {
+        return;
+    }
+    std::ofstream out(params.calib_save, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        LLAMA_LOG_ERROR("%s: cannot open DNP calibration save path '%s'\n", __func__, params.calib_save.c_str());
+        return;
+    }
+    out.write("LLDNPCL1", 8);
+    const uint32_t version = 1, hdr_flags = 0;
+    dna_calib_write(out, version);
+    dna_calib_write(out, hdr_flags);
+
+    size_t n_saved = 0;
+    auto save_layer = [&](const llama_dna_layer * L) {
+        if (!L) {
+            return;
+        }
+        const bool has_mb = !L->med_est.empty() && !L->band.empty() &&
+                            (int64_t) L->med_est.size() == L->n_ff &&
+                            (int64_t) L->band.size() == L->n_ff;
+        const bool has_mu = (int64_t) L->mu.size() == L->n_ff && !L->mu.empty();
+        const bool has_w = (int64_t) L->w_sum.size() == L->n_ff && !L->w_sum.empty();
+        const bool has_act = (int64_t) L->active_prev.size() == L->n_ff && !L->active_prev.empty();
+        const bool refined = L->dnp_refined || L->thresh_e != 0.0f ||
+                             L->phase == LLAMA_DNA_PHASE_PREDICT;
+        if (!refined && !has_mb && !has_w) {
+            return; // never touched: nothing worth persisting
+        }
+        uint32_t flags = 0;
+        if (has_mb) flags |= 1u;
+        if (has_mu) flags |= 2u;
+        if (has_w) flags |= 4u;
+        if (has_act) flags |= 8u;
+        const int32_t il = L->il;
+        const int32_t expert = L->is_moe ? L->expert : -1;
+        dna_calib_write(out, il);
+        dna_calib_write(out, expert);
+        dna_calib_write(out, L->n_ff);
+        dna_calib_write(out, L->n_embd);
+        dna_calib_write(out, flags);
+        dna_calib_write(out, L->m_est);
+        dna_calib_write(out, L->thresh_e);
+        dna_calib_write(out, L->preserved_e);
+        const uint32_t phase = (uint32_t) L->phase;
+        const uint32_t n_tok = L->n_tok_next.load(std::memory_order_relaxed);
+        dna_calib_write(out, phase);
+        dna_calib_write(out, n_tok);
+        dna_calib_write(out, L->dnp_refine_n);
+        dna_calib_write(out, L->n_tok_at_refine);
+        const uint8_t refined_u8 = L->dnp_refined ? 1 : 0;
+        dna_calib_write(out, refined_u8);
+        if (flags & 1u) {
+            dna_calib_write_vec(out, L->med_est);
+            dna_calib_write_vec(out, L->band);
+        }
+        if (flags & 2u) {
+            dna_calib_write_vec(out, L->mu);
+        }
+        if (flags & 4u) {
+            dna_calib_write_vec(out, L->w_sum);
+            dna_calib_write_vec(out, L->w_sum2);
+        }
+        if (flags & 8u) {
+            dna_calib_write_vec(out, L->active_prev);
+            std::vector<uint16_t> runs((size_t) L->n_ff, 0);
+            if ((int64_t) L->dnp_inactive_run.size() == L->n_ff) {
+                runs = L->dnp_inactive_run;
+            }
+            dna_calib_write_vec(out, runs);
+        }
+        n_saved++;
+    };
+    for (const auto & [gate, L] : layers) {
+        save_layer(L.get());
+    }
+    for (const auto & [down, experts] : moe_expert_layers) {
+        for (const auto & [expert, L] : experts) {
+            save_layer(L.get());
+        }
+    }
+    out.flush();
+    LLAMA_LOG_ERROR("%s: saved %zu DNP calibration records to '%s'\n",
+            __func__, n_saved, params.calib_save.c_str());
+}
+
+void llama_dna::load_calibration_for(llama_dna_layer & L) {
+    if (params.calib_load.empty()) {
+        return;
+    }
+    // Sparse-down derived state (c0/down_blocks) is not persisted; only
+    // DNP layers (nodown forced) or nodown DNA layers may restore.
+    if (!L.is_dnp && !params.nodown) {
+        return;
+    }
+    const auto & records = llama_dna_calib_records(params.calib_load);
+    const dna_calib_key key{ L.il, L.is_moe ? L.expert : -1 };
+    const auto it = records.find(key);
+    if (it == records.end()) {
+        return;
+    }
+    const dna_calib_rec & rec = it->second;
+    if (rec.n_ff != L.n_ff || rec.n_embd != L.n_embd) {
+        LLAMA_LOG_ERROR("%s: layer %d expert %d: DNP calibration shape mismatch (n_ff %lld vs %lld), skipping\n",
+                __func__, L.il, L.expert, (long long) rec.n_ff, (long long) L.n_ff);
+        return;
+    }
+    if (rec.flags & 1u) {
+        L.med_est = rec.med_est;
+        L.band = rec.band;
+    }
+    if (rec.flags & 2u) {
+        L.mu = rec.mu;
+    }
+    if (rec.flags & 4u) {
+        L.w_sum = rec.w_sum;
+        L.w_sum2 = rec.w_sum2;
+    }
+    if (rec.flags & 8u) {
+        L.active_prev = rec.active_prev;
+        L.dnp_inactive_run = rec.dnp_inactive_run;
+    }
+    L.m_est = rec.m_est;
+    L.thresh_e = rec.thresh_e;
+    L.preserved_e = rec.preserved_e;
+    L.dnp_refined = rec.dnp_refined != 0;
+    L.dnp_refine_n = rec.dnp_refine_n;
+    L.n_tok_at_refine = rec.n_tok_at_refine;
+    L.n_tok_next.store(rec.n_tok, std::memory_order_relaxed);
+    L.n_tok = rec.n_tok;
+    if (rec.phase == (uint32_t) LLAMA_DNA_PHASE_PREDICT) {
+        L.phase = LLAMA_DNA_PHASE_PREDICT;
+    }
 }
 
 uint32_t llama_dna::update() {

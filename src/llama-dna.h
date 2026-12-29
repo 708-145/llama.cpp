@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 struct llama_model;
@@ -101,6 +102,8 @@ struct llama_dna_params {
     bool     has_dnp_lq   = false; // an LQ model is loaded; combined DNA+DNP when dna_only too
     float    dnp_safe_T   = 0.3f;  // DNP-only seed threshold (imatrix Q5/IQ3 sweep best, flat 0.2-1.0)
     float    dnp_r_target = 0.95f; // preserved deviation energy target per expert/layer; 0 = off (use global T)
+    std::string calib_save;        // LLAMA_DNP_CALIB_SAVE: write refined state here at exit
+    std::string calib_load;        // LLAMA_DNP_CALIB_LOAD: read state from here at layer creation
     uint32_t dnp_wait     = 1;     // DNP-only HQ-first latch: consecutive inactive tokens before LQ
     float    thresh     = 0.5f;  // dead zone half-width, in units of mean |g~| or per-neuron std (see zmode)
     uint32_t n_calib    = 256;   // calibration tokens per phase (calibration runs on the first tokens of inference)
@@ -114,7 +117,7 @@ struct llama_dna_params {
     enum llama_dna_pred_kind pred_kind = LLAMA_DNA_PRED_QUANT;
     enum ggml_type           pred_type = GGML_TYPE_IQ4_XS; // quant predictor type
 
-    // env: LLAMA_DNA_T, LLAMA_DNA_CALIB, LLAMA_DNA_MIN_ACTIVE, LLAMA_DNA_ZMODE, LLAMA_DNA_MAX_BATCH, LLAMA_DNA_VERBOSE, LLAMA_DNA_PRED, LLAMA_DNP_SKIP_UP_LQ, LLAMA_DNP_T, LLAMA_DNP_WAIT, LLAMA_DNP_R
+    // env: LLAMA_DNA_T, LLAMA_DNA_CALIB, LLAMA_DNA_MIN_ACTIVE, LLAMA_DNA_ZMODE, LLAMA_DNA_MAX_BATCH, LLAMA_DNA_VERBOSE, LLAMA_DNA_PRED, LLAMA_DNP_SKIP_UP_LQ, LLAMA_DNP_T, LLAMA_DNP_WAIT, LLAMA_DNP_R, LLAMA_DNP_CALIB_SAVE, LLAMA_DNP_CALIB_LOAD
     static llama_dna_params from_env();
 
     // select the predictor by name (ggml type name); throws std::runtime_error on unknown names
@@ -191,6 +194,10 @@ public:
     void print_turn_stats() const;
     llama_dna_stats get_stats() const;
     void reset_measurement();
+
+    // DNP calibration persistence (LLAMA_DNP_CALIB_SAVE / _LOAD); no-op when unset
+    void save_calibration() const;
+    void load_calibration_for(llama_dna_layer & L);
 
     const llama_dna_params params;
 
