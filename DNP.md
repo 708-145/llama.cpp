@@ -230,6 +230,47 @@ Implementation notes (implemented; `LLAMA_DNP_R`, default 0.95, `0` = off):
 
 ---
 
+## Memory: models larger than RAM, RAM left for other apps
+
+Tested on `ook` (CPU-only, German locale) with HQ=`Q5_K_M` (939 MB) +
+LQ=`IQ3_XXS` (520 MB), DNP-only:
+
+- **Expert (MoE) cache is not usable for DNP's purpose**: `--moe-cache-mib`
+  fails context creation with `MoE cache requires a GPU backend` on
+  CPU-only builds (it is a VRAM cache for experts computed/uploaded on a
+  GPU). Even where available it still reads the host (mmap'd) weights, so
+  it does not remove the mmap/host-residency question.
+- **What actually bounds memory**: weights are zero-copy `CPU_Mapped`
+  buffers over `mmap`; the real anonymous-memory consumers are KV cache
+  (default ctx = `n_ctx_train`, e.g. 131072 → 6 GiB) and the CLI prompt
+  cache (default cap 8192 MiB). With `--cache-ram 0 -c 512 -ub 32 -b 32`
+  the same run peaks at only ~2.2 GiB RSS uncapped (kernel keeps faulted
+  pages resident) and completes under hard cgroup caps.
+- **No-prefetch + `MADV_RANDOM` ( DNA/DNP loads):** whole-file prefetch
+  (`MAP_POPULATE` + `POSIX_MADV_WILLNEED`) is disabled when
+  `llama_model_params.dna` is set (now also for DNP-only via
+  `mparams.dna = params.dna || !dnp_lq.empty()`, and for the LQ model),
+  and `*exps.weight` ranges are advised `POSIX_MADV_RANDOM`
+  (`llama_model_loader::dna_no_prefetch`, `llama_mmap` random ranges) so
+  the kernel pages in only touched expert rows and evicts aggressively.
+- **Measured under `systemd-run MemoryMax` (swap off):** OOM-killed during
+  load at 1.2/1.8/2.6/4.0 GiB before the overhead fixes; after the fixes
+  the full DNP-only run (807 tokens, 94.9% LQ evals) **completes under a
+  1.1 GiB cap** and under **900 MiB with `-c 512 -ub 32`**, i.e. with
+  combined GGUFs (1.46 GiB) larger than the cap and RAM left over for
+  other apps. The remaining floor is context/KV/compute buffers, not
+  weights.
+
+Recipe for bounded-RAM DNP:
+
+```sh
+systemd-run --user --scope -p MemoryMax=1100M -p MemorySwapMax=0 \
+  ./build/bin/llama-cli -m <hq.gguf> --dnp-lq <lq.gguf> \
+  --fit off --cache-ram 0 -c 512 -ub 32 -b 32 -t 4 ...
+```
+
+---
+
 ## Future Work
 
 - **Transposed HQ/LQ `down` projection:** Extend DNP to the `down` projection by storing a transposed (output-tiled) `down` matrix in both HQ and LQ (or IQ3_CXS2 + `mu`/`c0` delta form) and accumulating active neurons in HQ and inactive neurons in LQ per output tile.

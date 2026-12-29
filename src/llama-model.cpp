@@ -2065,10 +2065,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_prec_policy(ml);
 
+    // DNA/DNP reads host weights row-wise by direct pointer: whole-file
+    // prefetch (MAP_POPULATE + WILLNEED) would fault in both GGUFs and pin
+    // gigabytes of page cache. Disable it and advise expert ranges
+    // MADV_RANDOM instead, so resident memory stays bounded by the working
+    // set and a model larger than RAM still runs (kernel pages on demand).
+    ml.dna_no_prefetch = params.dna;
+
     // simple heuristic to disable prefetch when it is (probably) not helpful
     // if the model (without the lazy tensors, which are never prefetched) is larger than host RAM, then the first shards may be evicted before they are uploaded,
     // defeating the purpose of prefetching in the first place
-    bool prefetch = true;
+    bool prefetch = !ml.dna_no_prefetch;
     if (ml.use_mmap && !use_mlock && act_gpu_layers > 0) {
         size_t free, total;
         ggml_backend_dev_memory(cpu_dev, &free, &total);

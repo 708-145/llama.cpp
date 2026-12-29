@@ -79,6 +79,7 @@ struct llama_model_loader {
 
     bool use_mmap = false;
     bool use_direct_io = false;
+    bool dna_no_prefetch = false; // DNA/DNP: no whole-file prefetch, expert ranges get MADV_RANDOM
     bool check_tensors;
     bool no_alloc;
     bool load_mtp;

@@ -2224,11 +2224,11 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.check_tensors   = params.check_tensors;
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;
-    mparams.dna             = params.dna;
+    mparams.dna             = params.dna || !params.dnp_lq.empty(); // DNP-only also needs mmap-backed host weights
 
-    // DNA needs mmap'ed host weights and no repacked extra buffers; already forced by arg
+    // DNA/DNP need mmap'ed host weights and no repacked extra buffers; already forced by arg
     // parsing, assert to catch tools that bypass it.
-    if (params.dna) {
+    if (params.dna || !params.dnp_lq.empty()) {
         GGML_ASSERT(mparams.load_mode == LLAMA_LOAD_MODE_MMAP || mparams.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK);
         GGML_ASSERT(!mparams.use_extra_bufts);
     }

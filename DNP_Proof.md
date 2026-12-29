@@ -10,6 +10,7 @@ This document specifies Stage 1 (`Proof`) of Dynamic Neuron Precision (DNP) from
   - MoE support covers the same standard top-k MoE path already supported by DNA in `build_moe_ffn` (plus shared experts via `get_shared_layer` -> `get_layer`).
 - **Existing quant types only:** No new `ggml` quant types or LUT kernels. Test with HQ = `Q4_K` / `Q5_K` (or `Q4_K_M` / `Q5_K_M`) and LQ = `Q2_K` (transcoded offline as preparation, not at inference startup).
 - **CPU host memory only:** Both HQ and LQ `gate`/`up` tensors must be readable host buffers (`CPU` or `CPU_Mapped`, no repacked extra buffers).
+- **Memory-bounded operation (measured on Ook):** the MoE/expert cache cannot replace mmap for DNP (it requires a GPU backend and still reads host weights). Bounded residency instead comes from zero-copy `CPU_Mapped` weights + disabled whole-file prefetch + `POSIX_MADV_RANDOM` on `*exps.weight` ranges when `llama_model_params.dna` is set (DNP-only included), plus explicit caps on the anonymous consumers (KV context, prompt cache): `--cache-ram 0 -c 512 -ub 32 -b 32` runs a 1.46 GiB HQ+LQ pair under a 900 MiB–1.1 GiB cgroup cap with RAM left over. See `DNP.md` §Memory.
 
 ## Modes: DNA-only, DNP-only, DNA+DNP
 

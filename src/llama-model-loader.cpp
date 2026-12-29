@@ -1614,10 +1614,24 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
                 }
             }
 
-            const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
+            const size_t prefetch_size = (prefetch && use_mmap && !dna_no_prefetch) ? -1 : 0;
+
+            llama_mmap::ranges random_ranges;
+            if (dna_no_prefetch) {
+                // DNA/DNP reads host weights row-wise by direct pointer; advise
+                // the kernel to page in only touched rows and evict aggressively
+                // so resident memory stays bounded well below the file size.
+                for (const auto & it : weights_map) {
+                    const auto & w = it.second;
+                    if (w.idx == idx && w.tensor != nullptr &&
+                        strstr(w.tensor->name, "exps.weight") != nullptr) {
+                        random_ranges.emplace_back(w.offs, w.offs + ggml_nbytes(w.tensor));
+                    }
+                }
+            }
 
             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
-                    lazy.for_file(idx));
+                    lazy.for_file(idx), random_ranges);
             mmaps_used.emplace_back(mapping->size(), 0);
             if (mlock_mmaps) {
                 std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());

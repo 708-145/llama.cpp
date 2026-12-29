@@ -683,9 +683,11 @@ llama_context::llama_context(
                 lq_params.use_extra_bufts = false;
                 lq_params.no_alloc = false;
                 lq_params.dna = true;
-                // DNP-only loads the LQ model with dna=false: it needs mmap
-                // for cold-neuron paging, not the DNA calibration machinery.
-                lq_params.dna = params.dna;
+                // LQ model: dna=true so the loader applies the DNA mmap /
+                // no-prefetch treatment (cold-neuron paging); the DNA
+                // *calibration* machinery stays off via dna_params below
+                // (dnp_only), only the load path is affected.
+                lq_params.dna = true;
                 model_lq.reset(llama_model_load_from_file(cparams.dnp_lq, lq_params));
                 if (!model_lq) {
                     throw std::runtime_error(std::string("DNP: failed to load LQ model: ") + cparams.dnp_lq);
