@@ -66,6 +66,7 @@ struct llama_dna_stats {
     uint64_t pred_lq = 0;
     uint64_t pred_hq = 0;
     uint64_t pred_mu = 0;
+    uint64_t pred_border = 0; // extra HQ gate dots from borderline recompute (ablate=5)
     // per-expert threshold solve (DNP): achieved preserved deviation energy
     double   r_min = 1.0;
     double   r_avg = 0.0;
@@ -105,6 +106,8 @@ struct llama_dna_params {
     std::string calib_save;        // LLAMA_DNP_CALIB_SAVE: write refined state here at exit
     std::string calib_load;        // LLAMA_DNP_CALIB_LOAD: read state from here at layer creation
     int32_t     ablate = 0;        // LLAMA_DNP_ABLATE diagnostics (0=off,1=oracle_route,2=hq_gate_active,3=hq_up_inactive,4=hq_gate_inactive,5=borderline_hq_recompute)
+    float       border_lo = 0.5f;  // LLAMA_DNP_BORDER_LO: borderline window lower edge (x band)
+    float       border_hi = 1.5f;  // LLAMA_DNP_BORDER_HI: borderline window upper edge (x band)
     uint32_t dnp_wait     = 1;     // DNP-only HQ-first latch: consecutive inactive tokens before LQ
     float    thresh     = 0.5f;  // dead zone half-width, in units of mean |g~| or per-neuron std (see zmode)
     uint32_t n_calib    = 256;   // calibration tokens per phase (calibration runs on the first tokens of inference)
@@ -118,7 +121,7 @@ struct llama_dna_params {
     enum llama_dna_pred_kind pred_kind = LLAMA_DNA_PRED_QUANT;
     enum ggml_type           pred_type = GGML_TYPE_IQ4_XS; // quant predictor type
 
-    // env: LLAMA_DNA_T, LLAMA_DNA_CALIB, LLAMA_DNA_MIN_ACTIVE, LLAMA_DNA_ZMODE, LLAMA_DNA_MAX_BATCH, LLAMA_DNA_VERBOSE, LLAMA_DNA_PRED, LLAMA_DNP_SKIP_UP_LQ, LLAMA_DNP_T, LLAMA_DNP_WAIT, LLAMA_DNP_R, LLAMA_DNP_CALIB_SAVE, LLAMA_DNP_CALIB_LOAD, LLAMA_DNP_ABLATE
+    // env: LLAMA_DNA_T, LLAMA_DNA_CALIB, LLAMA_DNA_MIN_ACTIVE, LLAMA_DNA_ZMODE, LLAMA_DNA_MAX_BATCH, LLAMA_DNA_VERBOSE, LLAMA_DNA_PRED, LLAMA_DNP_SKIP_UP_LQ, LLAMA_DNP_T, LLAMA_DNP_WAIT, LLAMA_DNP_R, LLAMA_DNP_CALIB_SAVE, LLAMA_DNP_CALIB_LOAD, LLAMA_DNP_ABLATE, LLAMA_DNP_BORDER_LO, LLAMA_DNP_BORDER_HI
     static llama_dna_params from_env();
 
     // select the predictor by name (ggml type name); throws std::runtime_error on unknown names

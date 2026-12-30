@@ -142,6 +142,7 @@ struct llama_dna_layer {
     std::atomic<uint64_t> pred_lq{0};  // DNP: neurons evaluated with the LQ gate/up rows
     std::atomic<uint64_t> pred_hq{0};  // DNP: neurons evaluated with the HQ gate/up rows
     std::atomic<uint64_t> pred_mu{0};  // DNP: inactive neurons skipped via mu (skip_up_lq)
+    std::atomic<uint64_t> pred_border{0}; // extra HQ gate dots (borderline recompute, ablate=5)
     std::atomic<uint64_t> meas_mlp_up{0};
     std::atomic<uint64_t> meas_mlp_gate{0};
     std::atomic<uint64_t> meas_mlp_down{0};
@@ -963,6 +964,8 @@ llama_dna_params llama_dna_params::from_env() {
     if (const char * v = getenv("LLAMA_DNP_CALIB_SAVE")) { p.calib_save = v; }
     if (const char * v = getenv("LLAMA_DNP_CALIB_LOAD")) { p.calib_load = v; }
     p.ablate = llama_dna_env_int("LLAMA_DNP_ABLATE", p.ablate);
+    p.border_lo = llama_dna_env_float("LLAMA_DNP_BORDER_LO", p.border_lo);
+    p.border_hi = llama_dna_env_float("LLAMA_DNP_BORDER_HI", p.border_hi);
     if (const char * v = getenv("LLAMA_DNA_PRED"); v && *v) {
         p.set_pred_from_name(v);
     }
@@ -1930,6 +1933,7 @@ llama_dna_stats llama_dna::get_stats() const {
         s.pred_lq += L->pred_lq.load();
         s.pred_hq += L->pred_hq.load();
         s.pred_mu += L->pred_mu.load();
+        s.pred_border += L->pred_border.load();
         if (L->thresh_e > 0.0f) {
             if (s.thresh_avg == 0.0 && s.thresh_max == 0.0) {
                 s.r_min = s.r_max = L->preserved_e;
@@ -2051,10 +2055,11 @@ void llama_dna::print_turn_stats() const {
                 s.n_layers_on, s.n_layers_on + s.n_layers_off, s.pred_tokens, s.act_min, s.act_avg, s.act_max);
         if (s.pred_hq + s.pred_lq + s.pred_mu > 0) {
             const double tot = (double) (s.pred_hq + s.pred_lq + s.pred_mu);
-            LLAMA_LOG_ERROR("DNP use: %" PRIu64 " HQ evals (%.1f%%), %" PRIu64 " LQ evals (%.1f%%), %" PRIu64 " mu-skip (%.1f%%)\n",
+            LLAMA_LOG_ERROR("DNP use: %" PRIu64 " HQ evals (%.1f%%), %" PRIu64 " LQ evals (%.1f%%), %" PRIu64 " mu-skip (%.1f%%), borderline HQ dots = %" PRIu64 " (%.1f%% of gate evals)\n",
                     s.pred_hq, 100.0 * (double) s.pred_hq / tot,
                     s.pred_lq, 100.0 * (double) s.pred_lq / tot,
-                    s.pred_mu, 100.0 * (double) s.pred_mu / tot);
+                    s.pred_mu, 100.0 * (double) s.pred_mu / tot,
+                    s.pred_border, 100.0 * (double) s.pred_border / tot);
         }
         if (s.n_thresh_solved > 0) {
             LLAMA_LOG_ERROR("DNP per-expert T: R preserved min %.3f avg %.3f max %.3f, T_e min %.3f avg %.3f max %.3f (%u experts)\n",
@@ -2162,6 +2167,7 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
         uint64_t n_lq = 0;
         uint64_t n_hq = 0;
         uint64_t n_mu = 0;
+        uint64_t n_border = 0;
         for (int64_t i = i0; i < i1; ++i) {
             const bool was_active = L.active_prev[(size_t) i] != 0;
             // Combined DNA+DNP: gate is *always* the LQ estimate (the
@@ -2259,11 +2265,12 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
                         }
                         break;
                     case 5: { // borderline_hq_recompute: HQ gate dot only when
-                              // |ge-med| is within [0.5, 1.5]x band (decision
-                              // uncertain); counted in n_hq below via re-count.
+                              // |ge-med| is within [border_lo, border_hi]x band
+                              // (decision uncertain); counted separately.
                         const double dev = fabs((double) ge - (double) L.med_est[(size_t) i]);
                         const double bd  = (double) L.band[(size_t) i];
-                        if (bd > 0.0 && dev >= 0.5 * bd && dev <= 1.5 * bd && !gate_hq) {
+                        if (bd > 0.0 && dev >= (double) L.params->border_lo * bd &&
+                            dev <= (double) L.params->border_hi * bd && !gate_hq) {
                             float ghq = 0.0f;
                             L.vec_dot_gate((int) L.n_embd, &ghq, 0,
                                     (const char *) L.gate->data + (size_t) i * L.gate->nb[1], 0,
@@ -2271,7 +2278,7 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
                             if (!L.gate_b.empty()) { ghq += L.gate_b[(size_t) i]; }
                             ghq *= L.gate_s;
                             g = ghq;
-                            n_hq++; // honest accounting for the extra HQ dot
+                            n_border++; // honest accounting for the extra HQ dot
                             // decision from the exact HQ value (no latch override)
                             is_active = fabsf(ghq - L.med_est[(size_t) i]) >= L.band[(size_t) i];
                         }
@@ -2313,6 +2320,7 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
         L.pred_hq.fetch_add(n_hq, std::memory_order_relaxed);
         L.pred_lq.fetch_add(n_lq, std::memory_order_relaxed);
         L.pred_mu.fetch_add(n_mu, std::memory_order_relaxed);
+        L.pred_border.fetch_add(n_border, std::memory_order_relaxed);
         L.pred_act.fetch_add(n_active, std::memory_order_relaxed);
         if (L.params->measure) {
             L.meas_mlp_gate.fetch_add((uint64_t) (i1 - i0) * (uint64_t) L.n_embd, std::memory_order_relaxed);
@@ -2668,6 +2676,7 @@ void llama_dna::op_expert_route(ggml_tensor * dst, int ith, int nth, void * user
                 uint64_t n_lq = 0;
                 uint64_t n_hq = 0;
                 uint64_t n_mu = 0;
+                uint64_t n_border = 0;
                 for (int64_t i = 0; i < n_ff; ++i) {
                     const bool was_active = L->active_prev[(size_t) i] != 0;
                     // Combined DNA+DNP: gate always LQ (see op_route comment).
@@ -2748,14 +2757,15 @@ void llama_dna::op_expert_route(ggml_tensor * dst, int ith, int nth, void * user
                             case 5: {
                                 const double dev = fabs((double) ge - (double) L->med_est[(size_t) i]);
                                 const double bd  = (double) L->band[(size_t) i];
-                                if (bd > 0.0 && dev >= 0.5 * bd && dev <= 1.5 * bd && !gate_hq) {
+                                if (bd > 0.0 && dev >= (double) L->params->border_lo * bd &&
+                                    dev <= (double) L->params->border_hi * bd && !gate_hq) {
                                     float ghq = 0.0f;
                                     L->vec_dot_gate((int) L->n_embd, &ghq, 0, grow_hq, 0,
                                                     (const char *) xq_gate_hq, 0, 1);
                                     if (!L->gate_b.empty()) { ghq += L->gate_b[(size_t) i]; }
                                     ghq *= L->gate_s;
                                     g = ghq;
-                                    n_hq++;
+                                    n_border++;
                                     is_active = fabsf(ghq - L->med_est[(size_t) i]) >= L->band[(size_t) i];
                                 }
                                 break;
@@ -2796,6 +2806,7 @@ void llama_dna::op_expert_route(ggml_tensor * dst, int ith, int nth, void * user
                 L->pred_hq.fetch_add(n_hq, std::memory_order_relaxed);
                 L->pred_lq.fetch_add(n_lq, std::memory_order_relaxed);
                 L->pred_mu.fetch_add(n_mu, std::memory_order_relaxed);
+                L->pred_border.fetch_add(n_border, std::memory_order_relaxed);
                 L->pred_tok.fetch_add(1, std::memory_order_relaxed);
                 if (L->params->dnp_only) {
                     L->n_tok_next.fetch_add(1, std::memory_order_relaxed);
