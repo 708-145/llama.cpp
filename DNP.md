@@ -427,7 +427,8 @@ Steps (each with a kill gate):
    reliability check in `finalize_stats`. *Kill if σᵢ ≈ homogeneous
    (posterior degenerates to the fixed window).* → **DONE (see below)**
 2. **Gate posterior** (`LLAMA_DNP_ABLATE=7`): must beat `ablate=5`
-   at equal borderline hit rate, else stop.
+   at equal borderline hit rate, else stop. → **DONE — KILL GATE HIT
+   (see Step-2 results below)**
 3. **Up ladder:** paired up sums → σ_u,i; three-way choice.
 4. **Transposed down:** pair `down_lq`, dual-pack (IQ3_CXS2), tiered
    `op_down`/`op_expert_down`.
@@ -459,6 +460,35 @@ Future options (noted, not in steps 1–5):
   dense/sparse down; a gate-MQ tier would need the same packing for
   gate rows, which `llama_dna_pack_mr4_rows` already supports when
   `LLAMA_DNA_MR4` is set).
+
+**Step-2 results** (`LLAMA_DNP_ABLATE=7` posterior recompute: HQ gate
+dot iff `|band−|dev|| ≤ Z·W·σᵢ`, corrected units, `W`=σ widening;
+loaded `qwen35-sigma.calib`, T=0.3; WikiText-2 4×512, same flags;
+eff. bpw = HQshare·4.6 + LQshare·1.5625 + border/evals·4.6):
+
+| Case | PPL | HQ share | border/evals | eff. bpw |
+|---|---:|---:|---:|---:|
+| border [0.9, 1.1] (ablate=5) | 6.3344 | 20.1% | 1.79% | 2.25 |
+| **border [0.8, 1.25] (ablate=5)** | **5.8939** | 29.2% | 3.56% | **2.61** |
+| border [0.5, 1.5] (ablate=5) | 6.0565 | 42.9% | 6.41% | 3.16 |
+| post Z0.5 W1.4 (ablate=7) | 5.8197 | 51.0% | 7.39% | 3.45 |
+| post Z1.0 W1.0 (ablate=7) | 5.9295 | 57.1% | 8.51% | 3.69 |
+| post Z1.0 W1.4 (ablate=7) | 6.0589 | 62.3% | 9.24% | 3.88 |
+| post Z1.5 W1.4 (ablate=7) | 5.9890 | 68.4% | 9.72% | 4.09 |
+| post Z2.0 W1.4 (ablate=7) | 5.7630 | 72.1% | 9.85% | 4.21 |
+
+**Verdict: posterior gate recompute is dominated — stop here.**
+At comparable PPL (~5.82–5.89) the fixed window costs 2.61 bpw vs
+3.45 bpw posterior (+32%); interpolating the posterior front to
+2.61 bpw lands well above 6.3 PPL. The symmetric σᵢ window catches
+too much near-boundary mass on *both* sides (51–72% HQ share — a
+recompute that flips active also drags HQ up), whereas the fixed
+`[lo,hi]×band` window is effectively asymmetric in cost. Run-to-run
+noise is ±~0.1–0.25 PPL (non-monotonic Z curve; identical-flag dense
+runs quoted 5.7229–5.7578), but the bpw gap is far outside that.
+σᵢ itself is not wasted: it remains the right signal where the loss
+is additive error, not a boundary flip — Steps 3 (up ladder),
+4 (down tier) and the DNA-neutral option below still use it.
 
 - **DNA-skip combination:** inactive neurons need not touch LQ at
   all — emit the "neutral" value `muᵢ` (δ=0 in down form) instead of

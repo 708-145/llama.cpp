@@ -107,10 +107,14 @@ struct llama_dna_params {
     float    dnp_r_target = 0.95f; // preserved deviation energy target per expert/layer; 0 = off (use global T)
     std::string calib_save;        // LLAMA_DNP_CALIB_SAVE: write refined state here at exit
     std::string calib_load;        // LLAMA_DNP_CALIB_LOAD: read state from here at layer creation
-    int32_t     ablate = 0;        // LLAMA_DNP_ABLATE diagnostics (0=off,1=oracle_route,2=hq_gate_active,3=hq_up_inactive,4=hq_gate_inactive,5=borderline_hq_recompute,6=mq_oracle_route)
+    int32_t     ablate = 0;        // LLAMA_DNP_ABLATE diagnostics (0=off,1=oracle_route,2=hq_gate_active,3=hq_up_inactive,4=hq_gate_inactive,5=borderline_hq_recompute,6=mq_oracle_route,7=posterior_hq_recompute)
     std::string mq_path;           // LLAMA_DNP_MQ: optional middle-tier GGUF for ablate=6
     float       border_lo = 0.5f;  // LLAMA_DNP_BORDER_LO: borderline window lower edge (x band)
     float       border_hi = 1.5f;  // LLAMA_DNP_BORDER_HI: borderline window upper edge (x band)
+    float       post_z    = 1.0f;  // LLAMA_DNP_POST_Z: posterior window half-width in widened sigma units (ablate=7)
+    float       post_w    = 1.4f;  // LLAMA_DNP_POST_W: sigma widening factor for heavy tails (ablate=7)
+    bool        up_ladder = false; // LLAMA_DNP_UP_LADDER: three-way up tier choice for inactive neurons (mu/LQ/HQ)
+    float       up_tol    = 0.0f;  // LLAMA_DNP_UP_TOL: max expected |delta h| RMS to accept a cheaper up tier (0 = ladder off)
     uint32_t dnp_wait     = 1;     // DNP-only HQ-first latch: consecutive inactive tokens before LQ
     float    thresh     = 0.5f;  // dead zone half-width, in units of mean |g~| or per-neuron std (see zmode)
     uint32_t n_calib    = 256;   // calibration tokens per phase (calibration runs on the first tokens of inference)
@@ -124,7 +128,7 @@ struct llama_dna_params {
     enum llama_dna_pred_kind pred_kind = LLAMA_DNA_PRED_QUANT;
     enum ggml_type           pred_type = GGML_TYPE_IQ4_XS; // quant predictor type
 
-    // env: LLAMA_DNA_T, LLAMA_DNA_CALIB, LLAMA_DNA_MIN_ACTIVE, LLAMA_DNA_ZMODE, LLAMA_DNA_MAX_BATCH, LLAMA_DNA_VERBOSE, LLAMA_DNA_PRED, LLAMA_DNP_SKIP_UP_LQ, LLAMA_DNP_T, LLAMA_DNP_WAIT, LLAMA_DNP_R, LLAMA_DNP_CALIB_SAVE, LLAMA_DNP_CALIB_LOAD, LLAMA_DNP_ABLATE, LLAMA_DNP_BORDER_LO, LLAMA_DNP_BORDER_HI
+    // env: LLAMA_DNA_T, LLAMA_DNA_CALIB, LLAMA_DNA_MIN_ACTIVE, LLAMA_DNA_ZMODE, LLAMA_DNA_MAX_BATCH, LLAMA_DNA_VERBOSE, LLAMA_DNA_PRED, LLAMA_DNP_SKIP_UP_LQ, LLAMA_DNP_T, LLAMA_DNP_WAIT, LLAMA_DNP_R, LLAMA_DNP_CALIB_SAVE, LLAMA_DNP_CALIB_LOAD, LLAMA_DNP_ABLATE, LLAMA_DNP_BORDER_LO, LLAMA_DNP_BORDER_HI, LLAMA_DNP_POST_Z, LLAMA_DNP_POST_W, LLAMA_DNP_UP_LADDER, LLAMA_DNP_UP_TOL
     static llama_dna_params from_env();
 
     // select the predictor by name (ggml type name); throws std::runtime_error on unknown names

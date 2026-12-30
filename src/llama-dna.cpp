@@ -114,7 +114,8 @@ struct llama_dna_layer {
     std::vector<float>    res;     // [n_ff][R] reservoir of g (stats phase), then of dev/band (bias phase)
     std::vector<float>    res_est; // [n_ff][R] reservoir of g~
     std::vector<double>   sum_g, sum_g2, sum_ge, sum_ge2, sum_gge, sum_abs_ge;
-    std::vector<double>   mu_sum, sum_h2, sum_h2_act;
+    std::vector<double>   sum_u, sum_u2, sum_ue, sum_ue2, sum_uue; // paired up (u HQ, ue LQ) STATS sums
+    std::vector<double>   mu_sum, mu_sum2, sum_h2, sum_h2_act, sum_u2_inact;
     std::vector<uint32_t> mu_cnt, n_act;
 
     // DNP-only online refinement: per-neuron Welford accumulators over the
@@ -135,6 +136,11 @@ struct llama_dna_layer {
     // shrunk toward the expert mean in finalize_stats (empty = unknown).
     // Posterior routing signal: P(flip | margin) = Phi((band-|dev|)/sigma_i).
     std::vector<float> gate_sigma;
+    // Step-3 up ladder (see DNP.md): per-neuron up-residual std sigma_u =
+    // sd_u * sqrt(1 - corr_u^2) (STATS paired sums, affine residual of the
+    // LQ up against HQ up), RMS of HQ up over inactive tokens, and std of
+    // h around mu over inactive tokens (BIAS phase). Shrunk like gate_sigma.
+    std::vector<float> up_sigma, up_rms_inact, mu_sd;
     // DNP-only HQ-first latch: consecutive tokens with |ge - med| < band
     // before a neuron flips HQ -> LQ (0 = already latched/inactive,
     // >= dnp_wait = latched). Reset to 0 on the first active token.
@@ -263,6 +269,17 @@ static inline float llama_dna_estimate(const llama_dna_layer & L, int64_t i, con
         ge += L.gate_b[(size_t) i];
     }
     return ge * L.gate_s;
+}
+
+// LQ up estimate ue for neuron i (DNP layers only; xq in up_lq vdt layout).
+// Paired with the HQ up value ur[i] in the calibration observers.
+static inline float llama_dna_estimate_up_lq(const llama_dna_layer & L, int64_t i, const void * xq) {
+    float ue = 0.0f;
+    L.vec_dot_up_lq((int) L.n_embd, &ue, 0, llama_dna_lq_row(L, false, i), 0, (const char *) xq, 0, 1);
+    if (!L.up_b.empty()) {
+        ue += L.up_b[(size_t) i];
+    }
+    return ue * L.up_s;
 }
 
 struct llama_dna_xq_cache {
@@ -637,7 +654,8 @@ static void llama_dna_finalize_stats(llama_dna_layer & L) {
     // Step-1 posterior diagnostics (see DNP.md): raw per-neuron sigma,
     // and a flip-probability reliability table binned by margin/sigma.
     std::vector<double> sigma_raw;
-    if (nt > 0.0) { sigma_raw.assign((size_t) L.n_ff, -1.0); }
+    std::vector<double> up_sigma_raw;
+    if (nt > 0.0) { sigma_raw.assign((size_t) L.n_ff, -1.0); up_sigma_raw.assign((size_t) L.n_ff, -1.0); }
     // bins over z = (band - |dev|)/sigma: [-inf,-2),[-2,-1),[-1,0),[0,1),[1,2),[2,inf)
     double rel_pred[6] = {}; double rel_real[6] = {}; long rel_cnt[6] = {};
     for (int64_t i = 0; i < L.n_ff; ++i) {
@@ -705,6 +723,20 @@ static void llama_dna_finalize_stats(llama_dna_layer & L) {
                 sum_disagree += (double) disagree / (double) n;
             }
         }
+        // Step-3 up ladder: paired up sums -> sigma_u (affine-residual std
+        // of HQ up given LQ up), same form as gate sigma above.
+        if (L.is_dnp && nt > 0.0 && !L.sum_u.empty()) {
+            const double mean_u  = L.sum_u[(size_t) i] / nt;
+            const double var_u   = std::max(0.0, L.sum_u2[(size_t) i] / nt - mean_u*mean_u);
+            const double mean_ue = L.sum_ue[(size_t) i] / nt;
+            const double var_ue  = std::max(0.0, L.sum_ue2[(size_t) i] / nt - mean_ue*mean_ue);
+            const double sd_u = sqrt(var_u), sd_ue = sqrt(var_ue);
+            if (sd_u > 0.0 && sd_ue > 0.0) {
+                const double cov_u = L.sum_uue[(size_t) i] / nt - mean_u*mean_ue;
+                const double corr_u = cov_u / (sd_u*sd_ue);
+                up_sigma_raw[(size_t) i] = sd_u * sqrt(std::max(0.0, 1.0 - corr_u*corr_u));
+            }
+        }
         sum_sd     += sd;
         sum_sd_est += sd_est;
 
@@ -764,6 +796,26 @@ static void llama_dna_finalize_stats(llama_dna_layer & L) {
         for (double s : sigma_raw) { if (s >= 0.0) { sig_all.push_back(s); } }
         sig_p10 = pct(sig_all, 0.10); sig_p50 = pct(sig_all, 0.50); sig_p90 = pct(sig_all, 0.90);
         sig_rel_p10 = pct(rel_sig, 0.10); sig_rel_p90 = pct(rel_sig, 0.90);
+    }
+    // Step-3: shrink up_sigma toward the expert mean (same w as gate sigma).
+    if (L.is_dnp && !up_sigma_raw.empty() && nt > 0.0) {
+        double mean_us = 0.0; long n_us = 0;
+        for (double s : up_sigma_raw) { if (s >= 0.0) { mean_us += s; n_us++; } }
+        if (n_us > 0) { mean_us /= (double) n_us; }
+        const double w = nt / (nt + 16.0);
+        L.up_sigma.assign((size_t) L.n_ff, (float) mean_us);
+        for (int64_t i = 0; i < L.n_ff; ++i) {
+            if (up_sigma_raw[(size_t) i] >= 0.0) {
+                L.up_sigma[(size_t) i] = (float) (w * up_sigma_raw[(size_t) i] + (1.0 - w) * mean_us);
+            }
+        }
+        if (L.is_moe) {
+            LLAMA_LOG_ERROR("%s: layer %3d expert %d: up sigma mean %.3f (n %ld)\n",
+                    __func__, L.il, L.expert, mean_us, n_us);
+        } else {
+            LLAMA_LOG_ERROR("%s: layer %3d: up sigma mean %.3f (n %ld)\n",
+                    __func__, L.il, mean_us, n_us);
+        }
     }
     {
         std::string rel;
@@ -855,9 +907,16 @@ static void llama_dna_finalize_stats(llama_dna_layer & L) {
     std::vector<double>().swap(L.sum_ge2);
     std::vector<double>().swap(L.sum_gge);
     std::vector<double>().swap(L.sum_abs_ge);
+    std::vector<double>().swap(L.sum_u);
+    std::vector<double>().swap(L.sum_u2);
+    std::vector<double>().swap(L.sum_ue);
+    std::vector<double>().swap(L.sum_ue2);
+    std::vector<double>().swap(L.sum_uue);
 
     std::fill(L.res.begin(), L.res.end(), 0.0f);
     L.mu_sum    .assign(L.n_ff, 0.0);
+    L.mu_sum2   .assign(L.n_ff, 0.0);
+    L.sum_u2_inact.assign(L.n_ff, 0.0);
     L.sum_h2    .assign(L.n_ff, 0.0);
     L.sum_h2_act.assign(L.n_ff, 0.0);
     L.mu_cnt    .assign(L.n_ff, 0);
@@ -872,12 +931,25 @@ static void llama_dna_finalize_bias(llama_dna_layer & L) {
 
     double sum_h2 = 0.0, sum_h2_act = 0.0, sum_h2_mu = 0.0;
     uint64_t n_act = 0;
+    // Step-3 up ladder stats from the BIAS accumulators (inactive tokens):
+    // mu_sd = std of h around mu; up_rms_inact = RMS of HQ up when inactive.
+    L.up_rms_inact.resize((size_t) L.n_ff);
+    L.mu_sd.resize((size_t) L.n_ff);
     for (int64_t i = 0; i < L.n_ff; ++i) {
         L.mu[i] = L.mu_cnt[i] > 0 ? (float) (L.mu_sum[i] / L.mu_cnt[i]) : 0.0f;
         sum_h2     += L.sum_h2[i];
         sum_h2_act += L.sum_h2_act[i];
         sum_h2_mu  += (double) L.mu_cnt[i] * L.mu[i] * L.mu[i];
         n_act      += L.n_act[i];
+        if (L.mu_cnt[i] > 0) {
+            const double var_h = std::max(0.0, L.mu_sum2[(size_t) i] / (double) L.mu_cnt[i]
+                                                - (double) L.mu[i] * (double) L.mu[i]);
+            L.mu_sd[(size_t) i] = (float) sqrt(var_h);
+            L.up_rms_inact[(size_t) i] = (float) sqrt(L.sum_u2_inact[(size_t) i] / (double) L.mu_cnt[i]);
+        } else {
+            L.mu_sd[(size_t) i] = 0.0f;
+            L.up_rms_inact[(size_t) i] = 0.0f;
+        }
     }
 
     const double act_frac = (double) n_act / ((double) L.n_tok * L.n_ff);
@@ -909,6 +981,8 @@ static void llama_dna_finalize_bias(llama_dna_layer & L) {
 
         std::vector<float>().swap(L.res);
         std::vector<double>().swap(L.mu_sum);
+        std::vector<double>().swap(L.mu_sum2);
+        std::vector<double>().swap(L.sum_u2_inact);
         std::vector<double>().swap(L.sum_h2);
         std::vector<double>().swap(L.sum_h2_act);
         std::vector<uint32_t>().swap(L.mu_cnt);
@@ -978,6 +1052,8 @@ static void llama_dna_finalize_bias(llama_dna_layer & L) {
 
     std::vector<float>().swap(L.res);
     std::vector<double>().swap(L.mu_sum);
+    std::vector<double>().swap(L.mu_sum2);
+    std::vector<double>().swap(L.sum_u2_inact);
     std::vector<double>().swap(L.sum_h2);
     std::vector<double>().swap(L.sum_h2_act);
     std::vector<uint32_t>().swap(L.mu_cnt);
@@ -1064,6 +1140,10 @@ llama_dna_params llama_dna_params::from_env() {
     if (const char * v = getenv("LLAMA_DNP_MQ")) { p.mq_path = v; }
     p.border_lo = llama_dna_env_float("LLAMA_DNP_BORDER_LO", p.border_lo);
     p.border_hi = llama_dna_env_float("LLAMA_DNP_BORDER_HI", p.border_hi);
+    p.post_z    = llama_dna_env_float("LLAMA_DNP_POST_Z", p.post_z);
+    p.post_w    = llama_dna_env_float("LLAMA_DNP_POST_W", p.post_w);
+    p.up_ladder = llama_dna_env_int("LLAMA_DNP_UP_LADDER", p.up_ladder ? 1 : 0) != 0;
+    p.up_tol    = llama_dna_env_float("LLAMA_DNP_UP_TOL", p.up_tol);
     if (const char * v = getenv("LLAMA_DNA_PRED"); v && *v) {
         p.set_pred_from_name(v);
     }
@@ -1156,6 +1236,13 @@ void llama_dna_init_layer_traits(llama_dna * self, llama_dna_layer & L) {
     L.sum_ge2   .assign(L.n_ff, 0.0);
     L.sum_gge   .assign(L.n_ff, 0.0);
     L.sum_abs_ge.assign(L.n_ff, 0.0);
+    L.sum_u  .assign(L.n_ff, 0.0);
+    L.sum_u2 .assign(L.n_ff, 0.0);
+    L.sum_ue .assign(L.n_ff, 0.0);
+    L.sum_ue2.assign(L.n_ff, 0.0);
+    L.sum_uue.assign(L.n_ff, 0.0);
+    L.mu_sum2    .assign(L.n_ff, 0.0);
+    L.sum_u2_inact.assign(L.n_ff, 0.0);
 
     if (self->params.dnp_only) {
         // DNP-only: no calibration phase. Start in PREDICT with the safe
@@ -1478,6 +1565,7 @@ struct dna_calib_rec {
     std::vector<float> med_est, band, mu;
     std::vector<float> gate_corr_a, gate_corr_b;
     std::vector<float> gate_sigma;
+    std::vector<float> up_sigma, up_rms_inact, mu_sd;
     std::vector<double> w_sum, w_sum2;
     std::vector<uint8_t> active_prev;
     std::vector<uint16_t> dnp_inactive_run;
@@ -1559,6 +1647,15 @@ llama_dna_calib_records(const std::string & path) {
             if (ok && (flags & 32u)) {
                 ok = dna_calib_read_vec(in, rec.gate_sigma, (size_t) n_ff);
             }
+            if (ok && (flags & 64u)) {
+                ok = dna_calib_read_vec(in, rec.up_sigma, (size_t) n_ff);
+            }
+            if (ok && (flags & 128u)) {
+                ok = dna_calib_read_vec(in, rec.up_rms_inact, (size_t) n_ff);
+            }
+            if (ok && (flags & 256u)) {
+                ok = dna_calib_read_vec(in, rec.mu_sd, (size_t) n_ff);
+            }
             if (!ok) break;
             g_calib_cache[{ il, expert }] = std::move(rec);
         }
@@ -1597,6 +1694,9 @@ void llama_dna::save_calibration() const {
         const bool has_corr = (int64_t) L->gate_corr_a.size() == L->n_ff && !L->gate_corr_a.empty() &&
                               (int64_t) L->gate_corr_b.size() == L->n_ff;
         const bool has_sigma = (int64_t) L->gate_sigma.size() == L->n_ff && !L->gate_sigma.empty();
+        const bool has_up_sigma = (int64_t) L->up_sigma.size() == L->n_ff && !L->up_sigma.empty();
+        const bool has_up_rms = (int64_t) L->up_rms_inact.size() == L->n_ff && !L->up_rms_inact.empty();
+        const bool has_mu_sd = (int64_t) L->mu_sd.size() == L->n_ff && !L->mu_sd.empty();
         const bool refined = L->dnp_refined || L->thresh_e != 0.0f ||
                              L->phase == LLAMA_DNA_PHASE_PREDICT;
         if (!refined && !has_mb && !has_w) {
@@ -1609,6 +1709,9 @@ void llama_dna::save_calibration() const {
         if (has_act) flags |= 8u;
         if (has_corr) flags |= 16u;
         if (has_sigma) flags |= 32u;
+        if (has_up_sigma) flags |= 64u;
+        if (has_up_rms) flags |= 128u;
+        if (has_mu_sd) flags |= 256u;
         const int32_t il = L->il;
         const int32_t expert = L->is_moe ? L->expert : -1;
         dna_calib_write(out, il);
@@ -1652,6 +1755,15 @@ void llama_dna::save_calibration() const {
         }
         if (flags & 32u) {
             dna_calib_write_vec(out, L->gate_sigma);
+        }
+        if (flags & 64u) {
+            dna_calib_write_vec(out, L->up_sigma);
+        }
+        if (flags & 128u) {
+            dna_calib_write_vec(out, L->up_rms_inact);
+        }
+        if (flags & 256u) {
+            dna_calib_write_vec(out, L->mu_sd);
         }
         n_saved++;
     };
@@ -1710,6 +1822,15 @@ void llama_dna::load_calibration_for(llama_dna_layer & L) {
     }
     if (rec.flags & 32u) {
         L.gate_sigma = rec.gate_sigma;
+    }
+    if (rec.flags & 64u) {
+        L.up_sigma = rec.up_sigma;
+    }
+    if (rec.flags & 128u) {
+        L.up_rms_inact = rec.up_rms_inact;
+    }
+    if (rec.flags & 256u) {
+        L.mu_sd = rec.mu_sd;
     }
     L.m_est = rec.m_est;
     L.thresh_e = rec.thresh_e;
@@ -2292,6 +2413,10 @@ void llama_dna::op_observe(ggml_tensor * dst, int ith, int nth, void * userdata)
 
     thread_local std::vector<uint8_t> xq_pred;
     xq_pred.resize(ggml_row_size(L.pred_vdt, L.n_embd));
+    thread_local std::vector<uint8_t> xq_up_lq;
+    if (L.is_dnp) {
+        xq_up_lq.resize(ggml_row_size(L.vdt_up_lq, L.n_embd));
+    }
 
     for (int64_t t = 0; t < n_tokens; ++t) {
         const float * xr = (const float *) ((const char *) x->data  + t*x->nb[1]);
@@ -2299,6 +2424,9 @@ void llama_dna::op_observe(ggml_tensor * dst, int ith, int nth, void * userdata)
         const float * ur = (const float *) ((const char *) uo->data + t*uo->nb[1]);
 
         L.pred_from_float(xr, xq_pred.data(), L.n_embd);
+        if (L.is_dnp) {
+            L.from_float_up_lq(xr, xq_up_lq.data(), L.n_embd);
+        }
 
         const uint32_t k = L.n_slot + (uint32_t) t; // global reservoir index in this phase; n_tok_next accumulates across ubatches
 
@@ -2315,12 +2443,23 @@ void llama_dna::op_observe(ggml_tensor * dst, int ith, int nth, void * userdata)
                 L.sum_ge2[i]    += (double) ge*ge;
                 L.sum_gge[i]    += (double) g*ge;
                 L.sum_abs_ge[i] += fabsf(ge);
+                if (L.is_dnp) {
+                    const float u  = ur[i];
+                    const float ue = llama_dna_estimate_up_lq(L, i, xq_up_lq.data());
+                    L.sum_u[i]  += u;
+                    L.sum_u2[i] += (double) u*u;
+                    L.sum_ue[i] += ue;
+                    L.sum_ue2[i] += (double) ue*ue;
+                    L.sum_uue[i] += (double) u*ue;
+                }
             } else {
                 const float h   = llama_dna_act(L.act, g) * ur[i];
                 const float dev = fabsf(ge - L.med_est[i]);
                 L.sum_h2[i] += (double) h*h;
                 if (dev < L.band[i]) {
                     L.mu_sum[i] += h;
+                    L.mu_sum2[i] += (double) h*h;
+                    L.sum_u2_inact[i] += (double) ur[i] * (double) ur[i];
                     L.mu_cnt[i]++;
                 } else {
                     L.sum_h2_act[i] += (double) h*h;
@@ -2485,6 +2624,34 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
                         }
                         break;
                     }
+                    case 7: { // posterior_hq_recompute: HQ gate dot iff the
+                              // corrected estimate is within post_z * (post_w *
+                              // sigma_i) of the dead-zone boundary (per-neuron
+                              // window, Step-1 sigma; counted in pred_border).
+                        if (!gate_hq && !L.gate_sigma.empty()) {
+                            // corrected units (same transform as the latch):
+                            // ge was affine-corrected above; med/band are raw
+                            // g~ units, so transform them here.
+                            const float a_c = corr_a;
+                            const float b_c = corr_b;
+                            const float med_c  = a_c * L.med_est[(size_t) i] + b_c;
+                            const float band_c = fabsf(a_c) * L.band[(size_t) i];
+                            const float sig_c  = (float) L.params->post_w * fabsf(a_c) * L.gate_sigma[(size_t) i];
+                            const double margin = fabs((double) band_c - fabs((double) ge - (double) med_c));
+                            if (sig_c > 0.0f && margin <= (double) L.params->post_z * (double) sig_c) {
+                                float ghq = 0.0f;
+                                L.vec_dot_gate((int) L.n_embd, &ghq, 0,
+                                        (const char *) L.gate->data + (size_t) i * L.gate->nb[1], 0,
+                                        (const char *) xq_gate_hq, 0, 1);
+                                if (!L.gate_b.empty()) { ghq += L.gate_b[(size_t) i]; }
+                                ghq *= L.gate_s;
+                                g = ghq;
+                                n_border++;
+                                is_active = fabsf(ghq - L.med_est[(size_t) i]) >= L.band[(size_t) i];
+                            }
+                        }
+                        break;
+                    }
                     case 6: { // mq_oracle_route: MQ gate decides (latch overridden),
                               // LQ magnitudes below band, HQ gate/up above (honest: every gate costs an MQ dot)
                         if (L.gate_mq) {
@@ -2509,14 +2676,36 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
                 is_active = fabsf(g - L.med_est[(size_t) i]) >= L.band[(size_t) i];
             }
             L.active_prev[(size_t) i] = is_active ? 1 : 0;
-            if (!is_active && L.params->dnp_skip_up_lq) {
+            // Step-3 up ladder: tier 0 = mu-skip, 1 = LQ up, 2 = HQ up.
+            // Active neurons always HQ; inactive pick cheapest tier whose
+            // expected |delta h| RMS <= up_tol (prior stats; no up dot spent
+            // on the decision). Falls back to LQ when stats are missing.
+            int up_tier = is_active ? 2 : 1;
+            if (!is_active && L.params->up_ladder && L.params->up_tol > 0.0f &&
+                !L.up_sigma.empty() && !L.mu_sd.empty()) {
+                const float silu_g = fabsf(llama_dna_act(L.act, g));
+                const double err_lq = (double) silu_g * (double) L.up_sigma[(size_t) i];
+                const double err_mu = (double) L.mu_sd[(size_t) i];
+                const double tol = (double) L.params->up_tol;
+                if (err_mu <= tol && err_mu <= err_lq) {
+                    up_tier = 0;
+                } else if (err_lq > tol) {
+                    up_tier = 2;
+                }
+            }
+            if (up_tier == 0) {
+                out[i] = L.mu[(size_t) i];
+                n_mu++;
+                continue;
+            }
+            if (!is_active && up_tier == 1 && L.params->dnp_skip_up_lq) {
                 out[i] = L.mu[(size_t) i];
                 n_mu++;
                 continue;
             }
 
             float u = 0.0f;
-            const bool up_hq = is_active || (L.params->dnp_only && L.params->ablate == 3);
+            const bool up_hq = is_active || up_tier == 2 || (L.params->dnp_only && L.params->ablate == 3);
             const char * urow = up_hq ?
                 (const char *) L.up->data + (size_t) i * L.up->nb[1] :
                 llama_dna_lq_row(L, false, i);
@@ -2818,6 +3007,11 @@ void llama_dna::op_expert_observe(ggml_tensor * dst, int ith, int nth, void * us
             thread_local std::vector<uint8_t> xq_pred;
             xq_pred.assign(ggml_row_size(L->pred_vdt, L->n_embd), 0);
             L->pred_from_float(xr, xq_pred.data(), L->n_embd);
+            thread_local std::vector<uint8_t> xq_up_lq;
+            if (L->is_dnp) {
+                xq_up_lq.assign(ggml_row_size(L->vdt_up_lq, L->n_embd), 0);
+                L->from_float_up_lq(xr, xq_up_lq.data(), L->n_embd);
+            }
             const uint32_t k = L->n_slot + sample;
             for (int64_t i = 0; i < n_ff; ++i) {
                 const float ge = llama_dna_estimate(*L, i, xq_pred.data());
@@ -2831,12 +3025,23 @@ void llama_dna::op_expert_observe(ggml_tensor * dst, int ith, int nth, void * us
                     L->sum_ge2[i]    += (double) ge*ge;
                     L->sum_gge[i]    += (double) g*ge;
                     L->sum_abs_ge[i] += fabsf(ge);
+                    if (L->is_dnp) {
+                        const float u  = ur[i];
+                        const float ue = llama_dna_estimate_up_lq(*L, i, xq_up_lq.data());
+                        L->sum_u[i]  += u;
+                        L->sum_u2[i] += (double) u*u;
+                        L->sum_ue[i] += ue;
+                        L->sum_ue2[i] += (double) ue*ue;
+                        L->sum_uue[i] += (double) u*ue;
+                    }
                 } else {
                     const float h   = llama_dna_act(L->act, g) * ur[i];
                     const float dev = fabsf(ge - L->med_est[i]);
                     L->sum_h2[i] += (double) h*h;
                     if (dev < L->band[i]) {
                         L->mu_sum[i] += h;
+                        L->mu_sum2[i] += (double) h*h;
+                        L->sum_u2_inact[i] += (double) ur[i] * (double) ur[i];
                         L->mu_cnt[i]++;
                     } else {
                         L->sum_h2_act[i] += (double) h*h;
@@ -2992,6 +3197,27 @@ void llama_dna::op_expert_route(ggml_tensor * dst, int ith, int nth, void * user
                                 }
                                 break;
                             }
+                            case 7: { // posterior_hq_recompute, see op_route
+                                if (!gate_hq && !L->gate_sigma.empty()) {
+                                    const float a_c = corr_a;
+                                    const float b_c = corr_b;
+                                    const float med_c  = a_c * L->med_est[(size_t) i] + b_c;
+                                    const float band_c = fabsf(a_c) * L->band[(size_t) i];
+                                    const float sig_c  = (float) L->params->post_w * fabsf(a_c) * L->gate_sigma[(size_t) i];
+                                    const double margin = fabs((double) band_c - fabs((double) ge - (double) med_c));
+                                    if (sig_c > 0.0f && margin <= (double) L->params->post_z * (double) sig_c) {
+                                        float ghq = 0.0f;
+                                        L->vec_dot_gate((int) L->n_embd, &ghq, 0, grow_hq, 0,
+                                                        (const char *) xq_gate_hq, 0, 1);
+                                        if (!L->gate_b.empty()) { ghq += L->gate_b[(size_t) i]; }
+                                        ghq *= L->gate_s;
+                                        g = ghq;
+                                        n_border++;
+                                        is_active = fabsf(ghq - L->med_est[(size_t) i]) >= L->band[(size_t) i];
+                                    }
+                                }
+                                break;
+                            }
                             case 6: { // mq_oracle_route, see op_route
                                 if (L->gate_mq) {
                                     float gmq = 0.0f;
@@ -3015,7 +3241,26 @@ void llama_dna::op_expert_route(ggml_tensor * dst, int ith, int nth, void * user
                         is_active = fabsf(g - L->med_est[(size_t) i]) >= L->band[(size_t) i];
                     }
                     L->active_prev[(size_t) i] = is_active ? 1 : 0;
-                    if (!is_active && L->params->dnp_skip_up_lq) {
+                    // Step-3 up ladder, see op_route.
+                    int up_tier = is_active ? 2 : 1;
+                    if (!is_active && L->params->up_ladder && L->params->up_tol > 0.0f &&
+                        !L->up_sigma.empty() && !L->mu_sd.empty()) {
+                        const float silu_g = fabsf(llama_dna_act(L->act, g));
+                        const double err_lq = (double) silu_g * (double) L->up_sigma[(size_t) i];
+                        const double err_mu = (double) L->mu_sd[(size_t) i];
+                        const double tol = (double) L->params->up_tol;
+                        if (err_mu <= tol && err_mu <= err_lq) {
+                            up_tier = 0;
+                        } else if (err_lq > tol) {
+                            up_tier = 2;
+                        }
+                    }
+                    if (up_tier == 0) {
+                        out[i] = L->mu[(size_t) i];
+                        n_mu++;
+                        continue;
+                    }
+                    if (!is_active && up_tier == 1 && L->params->dnp_skip_up_lq) {
                         out[i] = L->mu[(size_t) i];
                         n_mu++;
                         continue;
@@ -3024,7 +3269,7 @@ void llama_dna::op_expert_route(ggml_tensor * dst, int ith, int nth, void * user
                     const int64_t up_row_hq = L->gate_up_exps ? n_ff + i : i;
                     const char * urow_hq = (const char *) up->data +
                         (size_t) e * up->nb[2] + (size_t) up_row_hq * up->nb[1];
-                    const bool up_hq = is_active || (L->params->dnp_only && L->params->ablate == 3);
+                    const bool up_hq = is_active || up_tier == 2 || (L->params->dnp_only && L->params->ablate == 3);
                     const char * urow = up_hq ? urow_hq : llama_dna_lq_row(*L, false, i);
                     n_hq += up_hq;
                     n_lq += !up_hq;
