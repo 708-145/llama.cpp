@@ -429,7 +429,8 @@ Steps (each with a kill gate):
 2. **Gate posterior** (`LLAMA_DNP_ABLATE=7`): must beat `ablate=5`
    at equal borderline hit rate, else stop. → **DONE — KILL GATE HIT
    (see Step-2 results below)**
-3. **Up ladder:** paired up sums → σ_u,i; three-way choice.
+3. **Up ladder:** paired up sums → σ_u,i; three-way choice. →
+   **DONE — KILL GATE HIT (see Step-3 results below)**
 4. **Transposed down:** pair `down_lq`, dual-pack (IQ3_CXS2), tiered
    `op_down`/`op_expert_down`.
 5. **Joint λ sweep:** one knob, PPL vs total eff. bpw.
@@ -489,6 +490,41 @@ runs quoted 5.7229–5.7578), but the bpw gap is far outside that.
 σᵢ itself is not wasted: it remains the right signal where the loss
 is additive error, not a boundary flip — Steps 3 (up ladder),
 4 (down tier) and the DNA-neutral option below still use it.
+
+**Step-3 results** (up ladder behind `LLAMA_DNP_UP_LADDER=1` +
+`LLAMA_DNP_UP_TOL`, borderline [0.8, 1.25] fixed on top; calib built
+combined CALIB=64 with paired up sums → `up_sigma` (flag 64),
+`up_rms_inact` (128), `mu_sd` (256) in `qwen35-up.calib`; expected
+`|Δh|` RMS priors `err_lq = |silu(ĝ)|·σ_u`, `err_mu = mu_sd`;
+WikiText-2 4×512, same flags; eff. bpw as in Step 2):
+
+| Case | PPL | HQ/LQ/mu share | eff. bpw |
+|---|---:|---|---:|
+| ref-baseline (border only) | 6.2423 | 34.0 / 66.0 / 0.0% | 2.74 |
+| ref-ablate3 (HQ up inactive) | 5.9546 | 58.7 / 41.3 / 0.0% | 3.34 |
+| upladder tol 0.02 | 6.5546 | 48.6 / 49.5 / 1.9% | 3.16 |
+| upladder tol 0.05 | 7.4034 | 39.9 / 57.2 / 3.0% | 2.87 |
+| upladder tol 0.1 | 8.7592 | 34.9 / 61.7 / 3.4% | 2.72 |
+| upladder tol 0.2 | 9.9862 | 34.1 / 62.2 / 3.7% | 2.69 |
+| upladder tol 0.4 | 10.8203 | 33.9 / 62.3 / 3.8% | 2.68 |
+
+**Verdict: up ladder is dominated — stop here.** Every ladder point
+sits strictly above the baseline front: at tol→0.4 the tier shares
+converge to the baseline (2.68 vs 2.74 bpw) yet PPL is 10.82 vs
+6.24. The failure is the mu-skip branch: `mu_sd` (std of `h` around
+`muᵢ` over BIAS inactive tokens) underestimates the true cost of
+skipping the LQ up at route time, so `err_mu ≤ err_lq` fires for
+neurons that actually need their LQ estimate. The global mu-skip
+reference (`LLAMA_DNP_SKIP_UP_LQ=1`) additionally segfaulted
+(exit 139, core dump right after threadpool init) — mu-skip as
+currently wired is unsafe independent of the ladder. Prior-based
+(HQ-up statistic) `err` estimates are too optimistic vs the
+per-token `|silu(ĝ)|·σ_u` error realised at route time. σ_u itself
+is measured (expert means 0.09–0.13) and persisted, but a usable
+ladder would need the *measured* `|û_LQ|` reorder variant (compute
+LQ up first, then decide) — not worth it: `ablate=3` already shows
+the whole HQ-up-on-inactive lever is worth only −4.5% PPL at ~50%
+HQ share.
 
 - **DNA-skip combination:** inactive neurons need not touch LQ at
   all — emit the "neutral" value `muᵢ` (δ=0 in down form) instead of
