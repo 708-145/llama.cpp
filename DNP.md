@@ -280,6 +280,52 @@ Implemented follow-ups:
   hit rates (Qwen4-35B, loaded affine calibration): [0.9, 1.1] → **3.8%**
   of gate evals; [0.5, 1.5] → **13.5%** of gate evals.
 
+Middle-tier (MQ) estimator check — is `IQ3_XXS` a materially better
+routing estimator than `IQ1_S`? Dense `IQ3_XXS` PPL is **5.7578**
+(vs dense HQ 5.7229, dense IQ1_S 6.4862; WikiText-2 4×512, same flags).
+Combined-mode diagnostics with `IQ3_XXS` as the LQ estimator
+(`--dna --dnp-lq IQ3_XXS`, `LLAMA_DNA_CALIB=32`, 3,788 expert
+`finalize_stats` lines aggregated):
+
+| Estimator | corr(g, g̃) | a_ols | resid √(1−corr²) | disagree |
+|---|---:|---:|---:|---:|
+| `IQ1_S` | 0.914 | 0.883 | 0.378 | 14.1% |
+| `IQ3_XXS` | **0.991** | **0.984** | **0.130** | **8.2%** |
+
+IQ3 nearly eliminates the scale bias (0.884→0.984) and cuts the affine
+residual by ~3× (0.378→0.130) and routing disagreement by ~40%
+(14.1%→8.5%). Combined-mode PPL with IQ3 as LQ (cold calibration,
+CALIB=32) was **5.7490** — already at dense-HQ level, though that run
+routes inactive neurons to IQ3 magnitudes, not IQ1. The honest
+3-precision-layer question — IQ3 gate decides, IQ1 magnitudes below
+the band, HQ above — is `LLAMA_DNP_ABLATE=6` (`LLAMA_DNP_MQ=<iq3.gguf>`,
+every gate costs one MQ dot, counted in `pred_mq` / `DNP MQ dots =`;
+loaded affine IQ1 calibration, T=0.3):
+
+| Case | PPL | vs dense HQ | eff. bpw* |
+|---|---:|---:|---:|
+| MQ-oracle (ablate=6, IQ3 decides / IQ1 below / HQ above) | **5.7879** | +1.1% | **4.32** |
+| borderline [0.5, 1.5] (2-level, above) | 5.7457 | +0.4% | 3.14 |
+| borderline [0.8, 1.25] (2-level, above) | 6.0514 | +5.7% | 2.40 |
+| oracle_route, HQ decides (ablate=1) | 5.9059 | +3.2% | — |
+
+Aggregated `print_stats` for the MQ-oracle run: **78.5% HQ share** of
+gate+up evals (520.8M HQ vs 142.6M LQ across 8,065 expert lines /
+647,800 routed tokens), plus one IQ3 gate dot per evaluated neuron.
+With IQ3_XXS ≈ 3.44 bpw (`e5m6` scale + 110 B `qs` per 256 weights =
+3.44 bpw, vs IQ1_S 1.5625 bpw), honest cost ≈
+0.785·4.6 (HQ) + 0.5·1.5625 (IQ1 gate+up below band, gate share) +
+1.0·3.44·0.5 (MQ gate only) ≈ **4.3–4.8 eff. bpw** — i.e. near-dense-HQ
+cost for dense-HQ quality, strictly worse than the 2-level borderline
+[0.5, 1.5] (5.7457 @ 3.14 bpw). **Verdict: 3-tier routing is not
+worthwhile on this pair.** Better *estimation* is real (above), but
+paying IQ3 bytes for every gate to save IQ1 bytes below the band
+loses to simply spending HQ bytes only near the boundary. If a
+3rd tier is ever revisited, it should be as the *magnitude* tier
+(IQ1 below / IQ3 middle / HQ above), not as a universal gate
+estimator — and only after beating borderline [0.8, 1.25] at equal
+bpw.
+
 Per-neuron affine correction + borderline recompute, measured
 (`qwen35-aff.calib`, combined-mode warmup, 16 chunks, CALIB=64 → 5,226
 experts refined; DNP-only T=0.3 seed; WikiText-2 4×512):

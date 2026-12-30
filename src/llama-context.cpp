@@ -701,6 +701,22 @@ llama_context::llama_context(
             // no_alloc=false. Per-layer weight readability is already enforced by
             // llama_dna::get_layer() via llama_dna_row_is_readable().
             llama_dna_params dna_params = llama_dna_params::from_env();
+            if (dna_params.ablate == 6 && !dna_params.mq_path.empty() && !model.no_alloc()) {
+                llama_model_params mq_params = llama_model_default_params();
+                mq_params.n_gpu_layers = 0;
+                mq_params.load_mode = LLAMA_LOAD_MODE_MMAP;
+                mq_params.use_extra_bufts = false;
+                mq_params.no_alloc = false;
+                mq_params.dna = true;
+                model_mq.reset(llama_model_load_from_file(dna_params.mq_path.c_str(), mq_params));
+                if (!model_mq) {
+                    throw std::runtime_error(std::string("DNP: failed to load MQ model: ") + dna_params.mq_path);
+                }
+                if (model_mq->arch != model.arch || model_mq->layers.size() != model.layers.size()) {
+                    throw std::runtime_error("DNP: MQ model architecture or layer count does not match HQ model");
+                }
+                dna_params.model_mq = model_mq.get();
+            }
             if (cparams.dna_pred) {
                 dna_params.set_pred_from_name(cparams.dna_pred); // CLI --dnapred overrides LLAMA_DNA_PRED
             }

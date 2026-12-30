@@ -67,6 +67,7 @@ struct llama_dna_stats {
     uint64_t pred_hq = 0;
     uint64_t pred_mu = 0;
     uint64_t pred_border = 0; // extra HQ gate dots from borderline recompute (ablate=5)
+    uint64_t pred_mq = 0;     // MQ gate dots (ablate=6 routing estimator)
     // per-expert threshold solve (DNP): achieved preserved deviation energy
     double   r_min = 1.0;
     double   r_avg = 0.0;
@@ -98,6 +99,7 @@ enum llama_dna_act {
 
 struct llama_dna_params {
     const llama_model * model_lq = nullptr;
+    const llama_model * model_mq = nullptr; // optional middle tier (ablate=6)
     bool     dna_only     = false; // calibrate with the quant predictor and skip inactive neurons (DNA)
     bool     dnp_only     = false; // route from token 0 with a safe threshold, refined online (DNP-only)
     bool     has_dnp_lq   = false; // an LQ model is loaded; combined DNA+DNP when dna_only too
@@ -105,7 +107,8 @@ struct llama_dna_params {
     float    dnp_r_target = 0.95f; // preserved deviation energy target per expert/layer; 0 = off (use global T)
     std::string calib_save;        // LLAMA_DNP_CALIB_SAVE: write refined state here at exit
     std::string calib_load;        // LLAMA_DNP_CALIB_LOAD: read state from here at layer creation
-    int32_t     ablate = 0;        // LLAMA_DNP_ABLATE diagnostics (0=off,1=oracle_route,2=hq_gate_active,3=hq_up_inactive,4=hq_gate_inactive,5=borderline_hq_recompute)
+    int32_t     ablate = 0;        // LLAMA_DNP_ABLATE diagnostics (0=off,1=oracle_route,2=hq_gate_active,3=hq_up_inactive,4=hq_gate_inactive,5=borderline_hq_recompute,6=mq_oracle_route)
+    std::string mq_path;           // LLAMA_DNP_MQ: optional middle-tier GGUF for ablate=6
     float       border_lo = 0.5f;  // LLAMA_DNP_BORDER_LO: borderline window lower edge (x band)
     float       border_hi = 1.5f;  // LLAMA_DNP_BORDER_HI: borderline window upper edge (x band)
     uint32_t dnp_wait     = 1;     // DNP-only HQ-first latch: consecutive inactive tokens before LQ

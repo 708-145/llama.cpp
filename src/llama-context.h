@@ -382,6 +382,7 @@ private:
     llama_moe_cache_ptr moe_cache;
 
     std::unique_ptr<llama_model, decltype(&llama_model_free)> model_lq{nullptr, llama_model_free};
+    std::unique_ptr<llama_model, decltype(&llama_model_free)> model_mq{nullptr, llama_model_free}; // LLAMA_DNP_MQ (ablate=6)
     std::unique_ptr<llama_dna> dna; // cparams.dna
 
     llama_measure_stats measurement{};

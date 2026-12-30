@@ -55,6 +55,10 @@ struct llama_dna_layer {
     const ggml_tensor * gate_lq = nullptr;
     const ggml_tensor * up_lq = nullptr;
     bool gate_up_exps_lq = false;
+    // optional middle tier (ablate=6 mq_oracle_route): decision from MQ gate
+    const ggml_tensor * gate_mq = nullptr;
+    const ggml_tensor * up_mq = nullptr;
+    bool gate_up_exps_mq = false;
 
     // affine terms (Restrictions 3, 4), copied out at get_layer time; empty = absent
     std::vector<float> gate_b; // [n_ff]
@@ -68,14 +72,20 @@ struct llama_dna_layer {
     ggml_vec_dot_t   vec_dot_up      = nullptr;
     ggml_vec_dot_t   vec_dot_gate_lq = nullptr;
     ggml_vec_dot_t   vec_dot_up_lq   = nullptr;
+    ggml_vec_dot_t   vec_dot_gate_mq = nullptr;
+    ggml_vec_dot_t   vec_dot_up_mq   = nullptr;
     ggml_from_float_t from_float_gate = nullptr;
     ggml_from_float_t from_float_up   = nullptr;
     ggml_from_float_t from_float_gate_lq = nullptr;
     ggml_from_float_t from_float_up_lq   = nullptr;
+    ggml_from_float_t from_float_gate_mq = nullptr;
+    ggml_from_float_t from_float_up_mq   = nullptr;
     enum ggml_type   vdt_gate = GGML_TYPE_F32;
     enum ggml_type   vdt_up   = GGML_TYPE_F32;
     enum ggml_type   vdt_gate_lq = GGML_TYPE_F32;
     enum ggml_type   vdt_up_lq   = GGML_TYPE_F32;
+    enum ggml_type   vdt_gate_mq = GGML_TYPE_F32;
+    enum ggml_type   vdt_up_mq   = GGML_TYPE_F32;
 
     bool mr4_enabled = false;
     ggml_from_float_t mr4_from_float = nullptr;
@@ -143,6 +153,7 @@ struct llama_dna_layer {
     std::atomic<uint64_t> pred_hq{0};  // DNP: neurons evaluated with the HQ gate/up rows
     std::atomic<uint64_t> pred_mu{0};  // DNP: inactive neurons skipped via mu (skip_up_lq)
     std::atomic<uint64_t> pred_border{0}; // extra HQ gate dots (borderline recompute, ablate=5)
+    std::atomic<uint64_t> pred_mq{0};     // MQ gate dots (ablate=6 routing estimator)
     std::atomic<uint64_t> meas_mlp_up{0};
     std::atomic<uint64_t> meas_mlp_gate{0};
     std::atomic<uint64_t> meas_mlp_down{0};
@@ -224,6 +235,13 @@ static inline float llama_dna_estimate_quant(const llama_dna_layer & L, int64_t 
     return ge;
 }
 
+static inline const char * llama_dna_mq_row(const llama_dna_layer & L, bool gate, int64_t i) {
+    const ggml_tensor * weights = gate ? L.gate_mq : L.up_mq;
+    const int64_t row = gate || !L.gate_up_exps_mq ? i : i + L.n_ff;
+    const size_t expert_offset = L.is_moe ? (size_t) L.expert * weights->nb[2] : 0;
+    return (const char *) weights->data + expert_offset + (size_t) row * weights->nb[1];
+}
+
 static inline const char * llama_dna_lq_row(const llama_dna_layer & L, bool gate, int64_t i) {
     const ggml_tensor * weights = gate ? L.gate_lq : L.up_lq;
     const int64_t row = gate || !L.gate_up_exps_lq ? i : i + L.n_ff;
@@ -244,9 +262,9 @@ static inline float llama_dna_estimate(const llama_dna_layer & L, int64_t i, con
 }
 
 struct llama_dna_xq_cache {
-    std::array<enum ggml_type, 4> types{};
-    std::array<const void *, 4> values{};
-    std::array<std::vector<uint8_t>, 4> storage;
+    std::array<enum ggml_type, 6> types{};
+    std::array<const void *, 6> values{};
+    std::array<std::vector<uint8_t>, 6> storage;
     size_t size = 0;
 
     const void * get(enum ggml_type type, ggml_from_float_t from_float, const float * x, int64_t n) {
@@ -964,6 +982,7 @@ llama_dna_params llama_dna_params::from_env() {
     if (const char * v = getenv("LLAMA_DNP_CALIB_SAVE")) { p.calib_save = v; }
     if (const char * v = getenv("LLAMA_DNP_CALIB_LOAD")) { p.calib_load = v; }
     p.ablate = llama_dna_env_int("LLAMA_DNP_ABLATE", p.ablate);
+    if (const char * v = getenv("LLAMA_DNP_MQ")) { p.mq_path = v; }
     p.border_lo = llama_dna_env_float("LLAMA_DNP_BORDER_LO", p.border_lo);
     p.border_hi = llama_dna_env_float("LLAMA_DNP_BORDER_HI", p.border_hi);
     if (const char * v = getenv("LLAMA_DNA_PRED"); v && *v) {
@@ -1159,6 +1178,21 @@ llama_dna_layer * llama_dna::get_layer(int il,
             return reject("LQ gate/up shapes do not match HQ");
         }
     }
+    const ggml_tensor * gate_mq = nullptr;
+    const ggml_tensor * up_mq = nullptr;
+    if (params.model_mq && params.ablate == 6) {
+        const auto & mq_layer = params.model_mq->layers[il];
+        gate_mq = shared ? mq_layer.ffn_gate_shexp : mq_layer.ffn_gate;
+        up_mq   = shared ? mq_layer.ffn_up_shexp   : mq_layer.ffn_up;
+        if (!llama_dna_row_is_readable(gate_mq) || !llama_dna_row_is_readable(up_mq)) {
+            return reject("MQ gate/up weights are not in plain host memory");
+        }
+        if (gate_mq->ne[0] != n_embd || gate_mq->ne[1] != n_ff ||
+            up_mq->ne[0] != n_embd || up_mq->ne[1] != n_ff ||
+            gate_mq->ne[2] != 1 || up_mq->ne[2] != 1) {
+            return reject("MQ gate/up shapes do not match HQ");
+        }
+    }
     if (!params.model_lq) {
         if (n_embd % ggml_blck_size(params.pred_type) != 0) {
             return reject("n_embd is not a multiple of the predictor block size");
@@ -1222,6 +1256,19 @@ llama_dna_layer * llama_dna::get_layer(int il,
             return reject("no compatible CPU activation quantization for the LQ gate/up types");
         }
     }
+    const ggml_type_traits_cpu * tr_gate_mq = nullptr;
+    const ggml_type_traits_cpu * tr_up_mq = nullptr;
+    if (gate_mq) {
+        tr_gate_mq = get_traits(gate_mq->type);
+        tr_up_mq = get_traits(up_mq->type);
+        if (!tr_gate_mq || !tr_gate_mq->vec_dot || !tr_up_mq || !tr_up_mq->vec_dot ||
+            n_embd % ggml_blck_size(gate_mq->type) != 0 ||
+            n_embd % ggml_blck_size(up_mq->type) != 0 ||
+            !get_traits(tr_gate_mq->vec_dot_type)->from_float ||
+            !get_traits(tr_up_mq->vec_dot_type)->from_float) {
+            return reject("no compatible CPU dot product for the MQ gate/up types");
+        }
+    }
 
     slot = std::make_unique<llama_dna_layer>();
     llama_dna_layer & L = *slot;
@@ -1237,6 +1284,8 @@ llama_dna_layer * llama_dna::get_layer(int il,
     L.is_dnp   = params.dnp_only || params.has_dnp_lq;
     L.gate_lq  = gate_lq;
     L.up_lq    = up_lq;
+    L.gate_mq  = gate_mq;
+    L.up_mq    = up_mq;
 
     L.gate_b = std::move(gate_b_v);
     L.up_b   = std::move(up_b_v);
@@ -1281,6 +1330,14 @@ llama_dna_layer * llama_dna::get_layer(int il,
         L.from_float_up_lq = get_traits(tr_up_lq->vec_dot_type)->from_float;
         L.vdt_gate_lq = tr_gate_lq->vec_dot_type;
         L.vdt_up_lq = tr_up_lq->vec_dot_type;
+        if (gate_mq) {
+            L.vec_dot_gate_mq = tr_gate_mq->vec_dot;
+            L.vec_dot_up_mq = tr_up_mq->vec_dot;
+            L.from_float_gate_mq = get_traits(tr_gate_mq->vec_dot_type)->from_float;
+            L.from_float_up_mq = get_traits(tr_up_mq->vec_dot_type)->from_float;
+            L.vdt_gate_mq = tr_gate_mq->vec_dot_type;
+            L.vdt_up_mq = tr_up_mq->vec_dot_type;
+        }
         LLAMA_LOG_ERROR("%s: layer %3d: DNP paired HQ %s and LQ gate/up %s/%s\n",
                 __func__, il, ggml_type_name(gate->type),
                 ggml_type_name(gate_lq->type), ggml_type_name(up_lq->type));
@@ -1734,6 +1791,29 @@ llama_dna_layer * llama_dna::get_moe_expert(int il, int expert,
             return reject("LQ expert gate/up shapes do not match HQ");
         }
     }
+    const ggml_tensor * gate_mq_w = nullptr;
+    const ggml_tensor * up_mq_w = nullptr;
+    bool gate_up_exps_mq = false;
+    if (params.model_mq && params.ablate == 6) {
+        if (il < 0 || (size_t) il >= params.model_mq->layers.size()) {
+            return reject("MQ layer index out of range");
+        }
+        const auto & mq_layer = params.model_mq->layers[il];
+        gate_up_exps_mq = mq_layer.ffn_gate_up_exps != nullptr;
+        gate_mq_w = gate_up_exps_mq ? mq_layer.ffn_gate_up_exps : mq_layer.ffn_gate_exps;
+        up_mq_w = gate_up_exps_mq ? mq_layer.ffn_gate_up_exps : mq_layer.ffn_up_exps;
+        if (!llama_dna_row_is_readable(gate_mq_w) || !llama_dna_row_is_readable(up_mq_w)) {
+            return reject("MQ expert gate/up weights are not in plain host memory");
+        }
+        const int64_t mq_gate_rows = gate_up_exps_mq ? gate_mq_w->ne[1] / 2 : gate_mq_w->ne[1];
+        const int64_t mq_up_rows = gate_up_exps_mq ? up_mq_w->ne[1] / 2 : up_mq_w->ne[1];
+        if (gate_mq_w->ne[0] != n_embd || up_mq_w->ne[0] != n_embd ||
+            gate_mq_w->ne[2] != n_expert || up_mq_w->ne[2] != n_expert ||
+            mq_gate_rows != n_ff || mq_up_rows != n_ff ||
+            (gate_up_exps_mq && (gate_mq_w->ne[1] % 2 != 0 || up_mq_w != gate_mq_w))) {
+            return reject("MQ expert gate/up shapes do not match HQ");
+        }
+    }
     if (n_embd % 64 != 0) {
         return reject("n_embd is not a multiple of 64");
     }
@@ -1774,6 +1854,19 @@ llama_dna_layer * llama_dna::get_moe_expert(int il, int expert,
             return reject("no CPU activation quantization for the LQ expert weights");
         }
     }
+    const ggml_type_traits_cpu * tr_gate_mq = nullptr;
+    const ggml_type_traits_cpu * tr_up_mq = nullptr;
+    if (gate_mq_w) {
+        tr_gate_mq = get_traits(gate_mq_w->type);
+        tr_up_mq = get_traits(up_mq_w->type);
+        if (!tr_gate_mq || !tr_gate_mq->vec_dot || !tr_up_mq || !tr_up_mq->vec_dot ||
+            n_embd % ggml_blck_size(gate_mq_w->type) != 0 ||
+            n_embd % ggml_blck_size(up_mq_w->type) != 0 ||
+            !get_traits(tr_gate_mq->vec_dot_type)->from_float ||
+            !get_traits(tr_up_mq->vec_dot_type)->from_float) {
+            return reject("no compatible CPU dot product for the MQ expert weights");
+        }
+    }
 
     slot = std::make_unique<llama_dna_layer>();
     llama_dna_layer & L = *slot;
@@ -1794,6 +1887,9 @@ llama_dna_layer * llama_dna::get_moe_expert(int il, int expert,
     L.gate_lq  = gate_lq_w;
     L.up_lq    = up_lq_w;
     L.gate_up_exps_lq = gate_up_exps_lq;
+    L.gate_mq  = gate_mq_w;
+    L.up_mq    = up_mq_w;
+    L.gate_up_exps_mq = gate_up_exps_mq;
 
     L.vec_dot_gate    = tr_gate->vec_dot;
     L.vec_dot_up      = tr_up->vec_dot;
@@ -1808,6 +1904,14 @@ llama_dna_layer * llama_dna::get_moe_expert(int il, int expert,
         L.vdt_up_lq = tr_up_lq->vec_dot_type;
         L.from_float_gate_lq = get_traits(L.vdt_gate_lq)->from_float;
         L.from_float_up_lq = get_traits(L.vdt_up_lq)->from_float;
+        if (gate_mq_w) {
+            L.vec_dot_gate_mq = tr_gate_mq->vec_dot;
+            L.vec_dot_up_mq = tr_up_mq->vec_dot;
+            L.vdt_gate_mq = tr_gate_mq->vec_dot_type;
+            L.vdt_up_mq = tr_up_mq->vec_dot_type;
+            L.from_float_gate_mq = get_traits(L.vdt_gate_mq)->from_float;
+            L.from_float_up_mq = get_traits(L.vdt_up_mq)->from_float;
+        }
     }
 
     llama_dna_init_layer_traits(this, L);
@@ -1934,6 +2038,7 @@ llama_dna_stats llama_dna::get_stats() const {
         s.pred_hq += L->pred_hq.load();
         s.pred_mu += L->pred_mu.load();
         s.pred_border += L->pred_border.load();
+        s.pred_mq += L->pred_mq.load();
         if (L->thresh_e > 0.0f) {
             if (s.thresh_avg == 0.0 && s.thresh_max == 0.0) {
                 s.r_min = s.r_max = L->preserved_e;
@@ -2060,6 +2165,8 @@ void llama_dna::print_turn_stats() const {
                     s.pred_lq, 100.0 * (double) s.pred_lq / tot,
                     s.pred_mu, 100.0 * (double) s.pred_mu / tot,
                     s.pred_border, 100.0 * (double) s.pred_border / tot);
+            LLAMA_LOG_ERROR("DNP MQ dots = %" PRIu64 " (%.1f%% of gate evals)\n",
+                    s.pred_mq, 100.0 * (double) s.pred_mq / tot);
         }
         if (s.n_thresh_solved > 0) {
             LLAMA_LOG_ERROR("DNP per-expert T: R preserved min %.3f avg %.3f max %.3f, T_e min %.3f avg %.3f max %.3f (%u experts)\n",
@@ -2161,6 +2268,8 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
         const void * xq_gate_lq = xq.get(L.vdt_gate_lq, L.from_float_gate_lq, xr, L.n_embd);
         const void * xq_up_hq = xq.get(L.vdt_up, L.from_float_up, xr, L.n_embd);
         const void * xq_up_lq = xq.get(L.vdt_up_lq, L.from_float_up_lq, xr, L.n_embd);
+        const void * xq_gate_mq = (L.params->ablate == 6 && L.gate_mq) ?
+            xq.get(L.vdt_gate_mq, L.from_float_gate_mq, xr, L.n_embd) : nullptr;
 
         uint64_t n_active = 0;
         uint64_t n_up = 0;
@@ -2168,6 +2277,7 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
         uint64_t n_hq = 0;
         uint64_t n_mu = 0;
         uint64_t n_border = 0;
+        uint64_t n_mq = 0;
         for (int64_t i = i0; i < i1; ++i) {
             const bool was_active = L.active_prev[(size_t) i] != 0;
             // Combined DNA+DNP: gate is *always* the LQ estimate (the
@@ -2284,6 +2394,23 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
                         }
                         break;
                     }
+                    case 6: { // mq_oracle_route: MQ gate decides (latch overridden),
+                              // LQ magnitudes below band, HQ gate/up above (honest: every gate costs an MQ dot)
+                        if (L.gate_mq) {
+                            float gmq = 0.0f;
+                            L.vec_dot_gate_mq((int) L.n_embd, &gmq, 0,
+                                    llama_dna_mq_row(L, true, i), 0,
+                                    (const char *) xq_gate_mq, 0, 1);
+                            if (!L.gate_b.empty()) { gmq += L.gate_b[(size_t) i]; }
+                            gmq *= L.gate_s;
+                            n_mq++;
+                            is_active = fabsf(gmq - L.med_est[(size_t) i]) >= L.band[(size_t) i];
+                            if (!is_active) {
+                                g = ge; // LQ gate magnitude (below band)
+                            }
+                        }
+                        break;
+                    }
                     default:
                         break; // 0=off, 3=hq_up_inactive (handled at up selection)
                 }
@@ -2321,6 +2448,7 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
         L.pred_lq.fetch_add(n_lq, std::memory_order_relaxed);
         L.pred_mu.fetch_add(n_mu, std::memory_order_relaxed);
         L.pred_border.fetch_add(n_border, std::memory_order_relaxed);
+        L.pred_mq.fetch_add(n_mq, std::memory_order_relaxed);
         L.pred_act.fetch_add(n_active, std::memory_order_relaxed);
         if (L.params->measure) {
             L.meas_mlp_gate.fetch_add((uint64_t) (i1 - i0) * (uint64_t) L.n_embd, std::memory_order_relaxed);
@@ -2671,12 +2799,15 @@ void llama_dna::op_expert_route(ggml_tensor * dst, int ith, int nth, void * user
                 const void * xq_gate_lq = dnp_xq.get(L->vdt_gate_lq, L->from_float_gate_lq, xr, L->n_embd);
                 const void * xq_up_hq = dnp_xq.get(L->vdt_up, L->from_float_up, xr, L->n_embd);
                 const void * xq_up_lq = dnp_xq.get(L->vdt_up_lq, L->from_float_up_lq, xr, L->n_embd);
+                const void * xq_gate_mq = (L->params->ablate == 6 && L->gate_mq) ?
+                    dnp_xq.get(L->vdt_gate_mq, L->from_float_gate_mq, xr, L->n_embd) : nullptr;
                 uint64_t n_active = 0;
                 uint64_t n_up = 0;
                 uint64_t n_lq = 0;
                 uint64_t n_hq = 0;
                 uint64_t n_mu = 0;
                 uint64_t n_border = 0;
+                uint64_t n_mq = 0;
                 for (int64_t i = 0; i < n_ff; ++i) {
                     const bool was_active = L->active_prev[(size_t) i] != 0;
                     // Combined DNA+DNP: gate always LQ (see op_route comment).
@@ -2770,6 +2901,22 @@ void llama_dna::op_expert_route(ggml_tensor * dst, int ith, int nth, void * user
                                 }
                                 break;
                             }
+                            case 6: { // mq_oracle_route, see op_route
+                                if (L->gate_mq) {
+                                    float gmq = 0.0f;
+                                    L->vec_dot_gate_mq((int) L->n_embd, &gmq, 0,
+                                            llama_dna_mq_row(*L, true, i), 0,
+                                            (const char *) xq_gate_mq, 0, 1);
+                                    if (!L->gate_b.empty()) { gmq += L->gate_b[(size_t) i]; }
+                                    gmq *= L->gate_s;
+                                    n_mq++;
+                                    is_active = fabsf(gmq - L->med_est[(size_t) i]) >= L->band[(size_t) i];
+                                    if (!is_active) {
+                                        g = ge; // LQ gate magnitude (below band)
+                                    }
+                                }
+                                break;
+                            }
                             default:
                                 break;
                         }
@@ -2807,6 +2954,7 @@ void llama_dna::op_expert_route(ggml_tensor * dst, int ith, int nth, void * user
                 L->pred_lq.fetch_add(n_lq, std::memory_order_relaxed);
                 L->pred_mu.fetch_add(n_mu, std::memory_order_relaxed);
                 L->pred_border.fetch_add(n_border, std::memory_order_relaxed);
+                L->pred_mq.fetch_add(n_mq, std::memory_order_relaxed);
                 L->pred_tok.fetch_add(1, std::memory_order_relaxed);
                 if (L->params->dnp_only) {
                     L->n_tok_next.fetch_add(1, std::memory_order_relaxed);
