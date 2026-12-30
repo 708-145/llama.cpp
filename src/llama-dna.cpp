@@ -1889,10 +1889,10 @@ void llama_dna::print_stats() const {
             return;
         }
         if (L->is_moe) {
-            LLAMA_LOG_ERROR("llama_dna::print_stats: layer %3d expert %d: %" PRIu64 " routed tokens predicted, active = %.1f%%, HQ = %" PRIu64 ", LQ = %" PRIu64 ", mu = %" PRIu64 ", T_e = %.3f, R_e = %.3f\n",
+            LLAMA_LOG_ERROR("llama_dna::print_stats: layer %3d expert %d: %" PRIu64 " routed tokens predicted, active = %.1f%%, HQ = %" PRIu64 ", LQ = %" PRIu64 ", mu = %" PRIu64 ", border = %" PRIu64 ", T_e = %.3f, R_e = %.3f\n",
                     L->il, L->expert, n_tok,
                     100.0 * (double) L->pred_act.load() / ((double) n_tok * L->n_ff),
-                    L->pred_hq.load(), L->pred_lq.load(), L->pred_mu.load(),
+                    L->pred_hq.load(), L->pred_lq.load(), L->pred_mu.load(), L->pred_border.load(),
                     (double) L->thresh_e, L->preserved_e);
         } else {
             LLAMA_LOG_ERROR("llama_dna::print_stats: layer %3d: %" PRIu64 " tokens predicted, active = %.1f%%, per token: observe %.3f ms, route %.3f ms, down %.3f ms\n",

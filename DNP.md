@@ -275,8 +275,35 @@ Implemented follow-ups:
   estimates for decision + `silu` magnitude in both DNP route paths).
   Attacks the scale bias and part of the routing disagreement for ~free.
 - **Borderline HQ recompute** (`LLAMA_DNP_ABLATE=5`): HQ gate dot only
-  when `|dev|` ∈ [0.5, 1.5]×band (decision uncertain), counted in
-  `pred_hq`. See the sweep for the measured borderline fraction.
+  when `|dev|` ∈ [`LLAMA_DNP_BORDER_LO`, `LLAMA_DNP_BORDER_HI`]×band
+  (decision uncertain), counted separately in `pred_border`. Measured
+  hit rates (Qwen4-35B, loaded affine calibration): [0.9, 1.1] → **3.8%**
+  of gate evals; [0.5, 1.5] → **13.5%** of gate evals.
+
+Per-neuron affine correction + borderline recompute, measured
+(`qwen35-aff.calib`, combined-mode warmup, 16 chunks, CALIB=64 → 5,226
+experts refined; DNP-only T=0.3 seed; WikiText-2 4×512):
+
+| Case | PPL | vs dense HQ | HQ share | borderline hits | eff. bpw* |
+|---|---:|---:|---:|---:|---:|
+| DNP-only baseline (no affine, sweep5 T=0.3) | 6.4906 | +13.4% | 1.07% | — | 1.60 |
+| **+ affine correction** | **6.2617** | +9.4% | 8.79% | — | 1.83 |
+| + borderline [0.9, 1.1] | 6.1814 | +8.0% | 18.2% | 3.8% of gate | 2.20 |
+| + borderline [0.8, 1.25] | 6.0514 | +5.7% | 27.6% | n/m† | 2.40† |
+| + borderline [0.5, 1.5] | 5.7457 | +0.4% | 41.8% | 13.5% of gate | 3.14 |
+| + borderline [0.0, 2.0] | 5.7704 | +0.8% | 57.0% | n/m† | 3.29† |
+
+\* effective bpw = bytes touched per FFN parameter per token, nominal
+quants HQ `Q4_K_XL` ≈ 4.6 bpw, LQ `IQ1_S` = 1.5625 bpw
+(`block_iq1_s`: 16-bit `d` + 32 B `qs` + 16 B `qh` per 256 weights);
+borderline HQ dots counted at HQ bpw. † pre-counter runs: eff. bpw
+undercounts borderline dots (HQ share from `pred_hq` only).
+
+Reading: affine correction alone buys −3.5% PPL for +0.23 eff. bpw.
+Borderline widening is a smooth dial to oracle-routing quality
+(oracle_route PPL 5.9059 @ 60.9% HQ); [0.5, 1.5] matches dense HQ
+(5.7457 vs 5.7229) at 3.14 eff. bpw vs 4.6 dense. The knee is around
+[0.8, 1.25].
 
 ---
 
