@@ -131,6 +131,10 @@ struct llama_dna_layer {
     // finalize_stats from paired sums; empty = identity). Applied to LQ gate
     // estimates in the DNP route paths before decision + silu magnitude.
     std::vector<float> gate_corr_a, gate_corr_b;
+    // per-neuron affine-residual std sigma_i = sd_g(i) * sqrt(1 - corr_i^2),
+    // shrunk toward the expert mean in finalize_stats (empty = unknown).
+    // Posterior routing signal: P(flip | margin) = Phi((band-|dev|)/sigma_i).
+    std::vector<float> gate_sigma;
     // DNP-only HQ-first latch: consecutive tokens with |ge - med| < band
     // before a neuron flips HQ -> LQ (0 = already latched/inactive,
     // >= dnp_wait = latched). Reset to 0 on the first active token.
@@ -630,6 +634,12 @@ static void llama_dna_finalize_stats(llama_dna_layer & L) {
     double sum_bias = 0.0, sum_sd = 0.0, sum_sd_est = 0.0, sum_corr = 0.0;
     double sum_a_ols = 0.0, sum_resid = 0.0, sum_disagree = 0.0;
     int n_corr = 0;
+    // Step-1 posterior diagnostics (see DNP.md): raw per-neuron sigma,
+    // and a flip-probability reliability table binned by margin/sigma.
+    std::vector<double> sigma_raw;
+    if (nt > 0.0) { sigma_raw.assign((size_t) L.n_ff, -1.0); }
+    // bins over z = (band - |dev|)/sigma: [-inf,-2),[-2,-1),[-1,0),[0,1),[1,2),[2,inf)
+    double rel_pred[6] = {}; double rel_real[6] = {}; long rel_cnt[6] = {};
     for (int64_t i = 0; i < L.n_ff; ++i) {
         const float  med    = llama_dna_median(L.res.data() + i*R, n);
         const double mean_g = L.sum_g[i] / nt;
@@ -665,10 +675,32 @@ static void llama_dna_finalize_stats(llama_dna_layer & L) {
                 const double band_e = L.params->zmode ? L.params->thresh * sd_est
                                                       : L.params->thresh * L.m_est;
                 long disagree = 0;
+                // Reliability check (Step 1): affine-correct the estimate,
+                // sigma from the paired sums, predicted flip prob
+                // 1-Phi(|margin|/sigma) vs realized flip, margin measured
+                // against the corrected dead zone in corrected units.
+                const double a_ols_i = cov / std::max(var_ge, 1e-30);
+                const double b_i     = mean_g - a_ols_i * mean_ge;
+                const double sig_i   = sd * sqrt(std::max(0.0, 1.0 - corr*corr));
+                if (!sigma_raw.empty()) { sigma_raw[(size_t) i] = sig_i; }
+                const double med_c  = a_ols_i * med_e + b_i;
+                const double band_c = fabs(a_ols_i) * band_e;
                 for (int t = 0; t < n; ++t) {
                     const bool ag = fabs((double) rg[t]  - (double) med)  >= band_g;
                     const bool ae = fabs((double) rge[t] - med_e)         >= band_e;
                     disagree += (ag != ae);
+                    if (sig_i > 0.0) {
+                        const double gc = a_ols_i * (double) rge[t] + b_i;
+                        const double marg = band_c - fabs(gc - med_c);
+                        const double z = marg / sig_i;
+                        const double pflip = 0.5 * erfc(fabs(z) * 0.7071067811865476);
+                        const bool flipped = (fabs(gc - med_c) >= band_c) != ag;
+                        const int bin = z < -2.0 ? 0 : z < -1.0 ? 1 : z < 0.0 ? 2 :
+                                        z <  1.0 ? 3 : z <  2.0 ? 4 : 5;
+                        rel_pred[bin] += pflip;
+                        rel_real[bin] += flipped ? 1.0 : 0.0;
+                        rel_cnt[bin]++;
+                    }
                 }
                 sum_disagree += (double) disagree / (double) n;
             }
@@ -701,6 +733,53 @@ static void llama_dna_finalize_stats(llama_dna_layer & L) {
             a = std::min(4.0, std::max(0.25, a));
             L.gate_corr_a[(size_t) i] = (float) a;
             L.gate_corr_b[(size_t) i] = (float) b;
+        }
+    }
+
+    // Step-1 diagnostics: shrink sigma_i toward the expert mean (same
+    // w = nt/(nt+16) as the affine fit), persist it, and log the
+    // distribution + flip-probability reliability table. Homogeneity
+    // check: p10/p90 of sigma_i/sd_i vs the "sigma ~ const*sd" model.
+    double sig_p10 = 0.0, sig_p50 = 0.0, sig_p90 = 0.0, sig_rel_p10 = 0.0, sig_rel_p90 = 0.0;
+    if (L.is_dnp && !sigma_raw.empty() && nt > 0.0) {
+        double mean_sig = 0.0; long n_sig = 0;
+        for (double s : sigma_raw) { if (s >= 0.0) { mean_sig += s; n_sig++; } }
+        if (n_sig > 0) { mean_sig /= (double) n_sig; }
+        const double w = nt / (nt + 16.0);
+        L.gate_sigma.assign((size_t) L.n_ff, (float) mean_sig);
+        std::vector<double> rel_sig; rel_sig.reserve((size_t) n_sig);
+        for (int64_t i = 0; i < L.n_ff; ++i) {
+            if (sigma_raw[(size_t) i] < 0.0) { continue; }
+            L.gate_sigma[(size_t) i] = (float) (w * sigma_raw[(size_t) i] + (1.0 - w) * mean_sig);
+            const double mean_gi = L.sum_g[(size_t) i] / nt;
+            const double sd_i = sqrt(std::max(0.0, L.sum_g2[(size_t) i] / nt - mean_gi*mean_gi));
+            if (sd_i > 0.0) { rel_sig.push_back(sigma_raw[(size_t) i] / sd_i); }
+        }
+        auto pct = [](std::vector<double> & v, double q) {
+            if (v.empty()) { return 0.0; }
+            std::sort(v.begin(), v.end());
+            return v[(size_t) std::min<double>((double) v.size() - 1.0, q * (double) v.size())];
+        };
+        std::vector<double> sig_all;
+        for (double s : sigma_raw) { if (s >= 0.0) { sig_all.push_back(s); } }
+        sig_p10 = pct(sig_all, 0.10); sig_p50 = pct(sig_all, 0.50); sig_p90 = pct(sig_all, 0.90);
+        sig_rel_p10 = pct(rel_sig, 0.10); sig_rel_p90 = pct(rel_sig, 0.90);
+    }
+    {
+        std::string rel;
+        for (int b = 0; b < 6; ++b) {
+            if (rel_cnt[b] == 0) { continue; }
+            char buf[96];
+            snprintf(buf, sizeof(buf), " bin%d: pred %.3f real %.3f (n %ld)",
+                    b, rel_pred[b] / (double) rel_cnt[b], rel_real[b] / (double) rel_cnt[b], rel_cnt[b]);
+            rel += buf;
+        }
+        if (L.is_moe) {
+            LLAMA_LOG_ERROR("%s: layer %3d expert %d: sigma_i p10/med/p90 = %.3f/%.3f/%.3f, sigma/sd p10/p90 = %.3f/%.3f, flip reliability:%s\n",
+                    __func__, L.il, L.expert, sig_p10, sig_p50, sig_p90, sig_rel_p10, sig_rel_p90, rel.c_str());
+        } else {
+            LLAMA_LOG_ERROR("%s: layer %3d: sigma_i p10/med/p90 = %.3f/%.3f/%.3f, sigma/sd p10/p90 = %.3f/%.3f, flip reliability:%s\n",
+                    __func__, L.il, sig_p10, sig_p50, sig_p90, sig_rel_p10, sig_rel_p90, rel.c_str());
         }
     }
 
@@ -1398,6 +1477,7 @@ struct dna_calib_rec {
     uint8_t dnp_refined = 0;
     std::vector<float> med_est, band, mu;
     std::vector<float> gate_corr_a, gate_corr_b;
+    std::vector<float> gate_sigma;
     std::vector<double> w_sum, w_sum2;
     std::vector<uint8_t> active_prev;
     std::vector<uint16_t> dnp_inactive_run;
@@ -1476,6 +1556,9 @@ llama_dna_calib_records(const std::string & path) {
                 ok = dna_calib_read_vec(in, rec.gate_corr_a, (size_t) n_ff) &&
                      dna_calib_read_vec(in, rec.gate_corr_b, (size_t) n_ff);
             }
+            if (ok && (flags & 32u)) {
+                ok = dna_calib_read_vec(in, rec.gate_sigma, (size_t) n_ff);
+            }
             if (!ok) break;
             g_calib_cache[{ il, expert }] = std::move(rec);
         }
@@ -1513,6 +1596,7 @@ void llama_dna::save_calibration() const {
         const bool has_act = (int64_t) L->active_prev.size() == L->n_ff && !L->active_prev.empty();
         const bool has_corr = (int64_t) L->gate_corr_a.size() == L->n_ff && !L->gate_corr_a.empty() &&
                               (int64_t) L->gate_corr_b.size() == L->n_ff;
+        const bool has_sigma = (int64_t) L->gate_sigma.size() == L->n_ff && !L->gate_sigma.empty();
         const bool refined = L->dnp_refined || L->thresh_e != 0.0f ||
                              L->phase == LLAMA_DNA_PHASE_PREDICT;
         if (!refined && !has_mb && !has_w) {
@@ -1524,6 +1608,7 @@ void llama_dna::save_calibration() const {
         if (has_w) flags |= 4u;
         if (has_act) flags |= 8u;
         if (has_corr) flags |= 16u;
+        if (has_sigma) flags |= 32u;
         const int32_t il = L->il;
         const int32_t expert = L->is_moe ? L->expert : -1;
         dna_calib_write(out, il);
@@ -1564,6 +1649,9 @@ void llama_dna::save_calibration() const {
         if (flags & 16u) {
             dna_calib_write_vec(out, L->gate_corr_a);
             dna_calib_write_vec(out, L->gate_corr_b);
+        }
+        if (flags & 32u) {
+            dna_calib_write_vec(out, L->gate_sigma);
         }
         n_saved++;
     };
@@ -1619,6 +1707,9 @@ void llama_dna::load_calibration_for(llama_dna_layer & L) {
     if (rec.flags & 16u) {
         L.gate_corr_a = rec.gate_corr_a;
         L.gate_corr_b = rec.gate_corr_b;
+    }
+    if (rec.flags & 32u) {
+        L.gate_sigma = rec.gate_sigma;
     }
     L.m_est = rec.m_est;
     L.thresh_e = rec.thresh_e;

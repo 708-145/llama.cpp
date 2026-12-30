@@ -397,3 +397,77 @@ systemd-run --user --scope -p MemoryMax=1100M -p MemorySwapMax=0 \
 ## Future Work
 
 - **Transposed HQ/LQ `down` projection:** Extend DNP to the `down` projection by storing a transposed (output-tiled) `down` matrix in both HQ and LQ (or IQ3_CXS2 + `mu`/`c0` delta form) and accumulating active neurons in HQ and inactive neurons in LQ per output tile.
+
+---
+
+## Posterior σᵢ routing (plan, tracked here)
+
+**Idea:** replace the three independent proxy heuristics (dead-zone for
+gate, binary active/inactive for up, always-HQ for down) with one
+loss model: upgrade a neuron to a higher tier iff its expected
+downstream squared error exceeds `λ · Δbytes` (single global price
+knob tracing the PPL-vs-bpw front).
+
+Signal: with affine correction `ĝ = aᵢ·g̃ + bᵢ`, the true gate is
+`g = ĝ + ε`, `ε ~ (0, σᵢ²)`, `σᵢ = sd_g(i)·√(1−corrᵢ²)` — computable
+in `finalize_stats` from the paired sums already accumulated, stored
+per neuron (shrunk toward the expert mean), persisted in the calib
+file (flag bit 32). Gate rule candidates: flip-probability
+`P_flip = Φ((band−|dev|)/σᵢ)` (per-neuron borderline width ∝ σᵢ
+instead of the fixed `[lo,hi]×band` window) plus magnitude loss
+`|silu′(ĝ)|·σᵢ·|uᵢ|`; up rule: three-way ladder
+(mu-skip / LQ / HQ) by `err·‖W_down[:,i]‖²` vs `λ`; down rule (needs
+transposed down, see §Future Work): HQ down iff
+`|δᵢ|·σ_down,i > λ·Δbytes` in the δ-form
+`y = c0 + Σ δᵢ·W↓colᵢ`, `δᵢ = hᵢ − muᵢ`.
+
+Steps (each with a kill gate):
+
+1. **σᵢ diagnostics** — per-neuron σᵢ distribution + flip-probability
+   reliability check in `finalize_stats`. *Kill if σᵢ ≈ homogeneous
+   (posterior degenerates to the fixed window).* → **DONE (see below)**
+2. **Gate posterior** (`LLAMA_DNP_ABLATE=7`): must beat `ablate=5`
+   at equal borderline hit rate, else stop.
+3. **Up ladder:** paired up sums → σ_u,i; three-way choice.
+4. **Transposed down:** pair `down_lq`, dual-pack (IQ3_CXS2), tiered
+   `op_down`/`op_expert_down`.
+5. **Joint λ sweep:** one knob, PPL vs total eff. bpw.
+
+Future options (noted, not in steps 1–5):
+
+**Step-1 results** (Qwen4-35B, combined `--dna --dnp-lq IQ1_S`,
+`LLAMA_DNA_CALIB=32`, 3,788 expert `finalize_stats` lines aggregated;
+σᵢ = `sd_g·√(1−corrᵢ²)` shrunk toward the expert mean with
+`w = nt/(nt+16)`, persisted flag bit 32 in `qwen35-sigma.calib`):
+
+- σᵢ is **heterogeneous**: median expert σᵢ p10/med/p90 =
+  **0.134 / 0.172 / 0.220** (p90/p10 = 1.64×); normalized σᵢ/sdᵢ
+  p10/p90 = 0.269 / 0.515 (**1.91×**). Not constant×sd — proceed.
+- Flip-probability reliability (predicted `1−Φ(|margin|/σᵢ)` vs
+  realized flip rate, pooled): bins by `z=(band−|dev|)/σᵢ` track
+  monotonically — z∈[0,1): pred 0.288 / real 0.281; z∈[-1,0):
+  0.319 / 0.435; z∈[1,2): 0.077 / 0.086 (good); deep-inactive
+  z<−2: 0.003 / 0.103 and deep-active z≥2: 0.009 / 0.047
+  (underestimates the tails — Gaussian tails are lighter than the
+  real residual; expect a widening factor ~1.3–1.5 on σᵢ in Step 2,
+  or an empirical reliability table).
+- Combined-mode PPL in this diagnostics run: **5.7292** (dense HQ
+  5.7229). IQ3_CXS2 note: none of this depends on the LQ quant type —
+  σᵢ is computed from paired sums for *any* estimator (IQ1_S here).
+  IQ3_CXS2 enters at Step 4 as the transposed-down packing (and
+  optionally as the MQ tier: its packed MR4 path already exists for
+  dense/sparse down; a gate-MQ tier would need the same packing for
+  gate rows, which `llama_dna_pack_mr4_rows` already supports when
+  `LLAMA_DNA_MR4` is set).
+
+- **DNA-skip combination:** inactive neurons need not touch LQ at
+  all — emit the "neutral" value `muᵢ` (δ=0 in down form) instead of
+  `silu(ĝ)·û_LQ`. The σᵢ model predicts exactly when the LQ estimate
+  is worse than `muᵢ` (`err_LQ > err_mu`); combine with DNA's skip
+  path so skipped neurons cost zero gate/up bytes.
+- **3 precision levels (LQ/MQ/HQ):** with per-tier σ (σ_LQ from IQ1,
+  σ_MQ from IQ3_XXS/CXS2) the ladder is the same rule at two λ
+  thresholds: neutral/MQ below, HQ above. The MQ-oracle result above
+  (78.5% HQ share, 4.32 eff. bpw) used MQ as a *universal* gate
+  estimator; a σᵢ-driven ladder spends MQ bytes only where the LQ
+  posterior is genuinely uncertain — that variant is still open.
