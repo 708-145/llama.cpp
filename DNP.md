@@ -638,6 +638,30 @@ source are consistently worse than CXS2 columns. Net: no partition
 of {dense, Q5_K, CXS2, IQ1_S} × {score, by-active} beats the dense
 nodown front; sparse-down line closed.
 
+**Why Q5_K loses to CXS2 despite ~2.3 extra bpw** (mechanism,
+verified in code; caveat: 1-chunk noise ±0.7, ordering consistent
+across two independent partitions but not ironclad — a packed-tier
+vs dequantized-source RMSE comparison would confirm directly):
+
+1. **Error metric.** CXS2 minimizes MSE to the column itself:
+   per-16-weight subblock coordinate descent on the scale
+   (`dna_iq3_cxs2_subblock_mse_scale`, `ggml-iq3-cxs2.c:78`),
+   non-uniform grid {1,3,9,27}×sign — exactly the quantity PPL
+   feels, `δᵢ·(col−col̂)`. Q5_K ref path uses heuristic weights
+   `av_x+|x|` and a min/max affine fit per 32-block with 6-bit
+   block scales/mins (`quantize_row_q5_K_impl`,
+   `ggml-quants.c:1793-1803`) — designed for matmul rows against
+   activations, not standalone columns.
+2. **Double quantization.** Both tiers requantize the already-
+   lossy Q4_K_XL down. CXS2's MSE-optimal scale fits the
+   dequantized values directly; Q5_K's affine fit re-spreads the
+   source error across a min/max range — a second independent
+   error term. More bits, more error sources.
+3. **Block span.** CXS2: scale per 16 weights, 8 scales per
+   160-line. Q5_K: scale+min per 32, 6-bit-quantized within a
+   256-block. For a 1952-long heterogeneous column, CXS2's local
+   adaptation beats Q5_K's single-range-per-256 fit.
+
 - **DNA-skip combination:** inactive neurons need not touch LQ at
   all — emit the "neutral" value `muᵢ` (δ=0 in down form) instead of
   `silu(ĝ)·û_LQ`. The σᵢ model predicts exactly when the LQ estimate
