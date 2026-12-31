@@ -68,6 +68,8 @@ struct llama_dna_stats {
     uint64_t pred_mu = 0;
     uint64_t pred_border = 0; // extra HQ gate dots from borderline recompute (ablate=5)
     uint64_t pred_mq = 0;     // MQ gate dots (ablate=6 routing estimator)
+    uint64_t pred_down_hq = 0; // Step-4: active neurons taking HQ down tier
+    uint64_t pred_down_lq = 0; // Step-4: active neurons taking LQ down tier
     // per-expert threshold solve (DNP): achieved preserved deviation energy
     double   r_min = 1.0;
     double   r_avg = 0.0;

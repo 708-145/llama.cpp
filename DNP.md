@@ -432,7 +432,8 @@ Steps (each with a kill gate):
 3. **Up ladder:** paired up sums → σ_u,i; three-way choice. →
    **DONE — KILL GATE HIT (see Step-3 results below)**
 4. **Transposed down:** pair `down_lq`, dual-pack (IQ3_CXS2), tiered
-   `op_down`/`op_expert_down`.
+   `op_down`/`op_expert_down`. → **DONE — KILL GATE HIT (see Step-4
+   results below)**
 5. **Joint λ sweep:** one knob, PPL vs total eff. bpw.
 
 Future options (noted, not in steps 1–5):
@@ -525,6 +526,48 @@ ladder would need the *measured* `|û_LQ|` reorder variant (compute
 LQ up first, then decide) — not worth it: `ablate=3` already shows
 the whole HQ-up-on-inactive lever is worth only −4.5% PPL at ~50%
 HQ share.
+
+**Step-4 results** (down ladder behind `LLAMA_DNP_DOWN_LADDER=1` +
+`LLAMA_DNP_DOWN_TOL2`; borderline [0.8, 1.25] fixed on top; loaded
+`qwen35-up.calib`; δ-form sparse down `y = c0 + Σ δᵢ·W↓colᵢ`,
+`δ = h − mu`; both tiers runtime-packed IQ3_CXS2 @ 3.20 bpw — HQ from
+Q4_K_XL down, LQ from IQ1_S down; tier rule HQ iff
+`|δᵢ|·σ_down,i > tol2`, `σ_down,i = ||col_HQ − col_LQ||`):
+
+| Case | PPL (2-chunk) | downLQ share | eff. bpw* |
+|---|---:|---:|---:|
+| ref-baseline-nodown (dense HQ down, 4-chunk) | 6.2423 | — | 2.74 |
+| sparse all-HQ tol0 (4-chunk) | 6.5298 | 0% | 2.74 |
+| tol 0 | 5.5938 | 0% | 2.79† |
+| tol 0.01 | 5.9429 | (high) | 2.79† |
+| tol 0.02 | 5.5873 | 93.2% | 2.79† |
+| tol 0.05 | 5.9705 | — | 2.79† |
+| tol 0.1 | 6.0792 | — | 2.79† |
+| tol 0.2 | 6.3317 | 99.9% | 2.79† |
+| tol 999 (all LQ) | 6.4501 | 100% | 2.79† |
+
+† eff. bpw identical across tol: both tiers are IQ3_CXS2 blocks
+(3.20 bpw), so the tier switch changes *which* block is touched, not
+how many bytes. 2-chunk gate/up shares (HQ 36.7% / LQ 63.3% /
+border 3.4%) give ≈2.8 by the Step-2 formula; the 4-chunk baseline
+convention gives 2.74. 1-chunk diagnostics confirm shares: tol0.02 →
+93.2% LQ, tol0.2 → 99.9%, tol999 → 100% (PPL 4.2556 / 4.7451 / 4.7274
+vs tol0 4.2878).
+
+**Verdict: down ladder is dominated as a bpw lever — stop here.**
+The `|δ|·σ_down` score ranks correctly (tol0.02 at 93% LQ matches
+all-HQ quality; the ~7% of neurons above tol0.02 carry the quality),
+but quality-at-constant-cost is not the objective: every tol point
+costs the same eff. bpw, and `tol→∞` is strictly worse. Sparse
+all-HQ down itself is also worse than the dense nodown baseline
+(6.5298 vs 6.2423, +4.6%) — IQ3_CXS2 repacking of the down tensor
+costs quality before tiering even starts. A bytes-changing variant
+(LQ tier at IQ1-class bpw, or zeroing tiny-score δ contributions)
+would be a different mechanism; as implemented (equal-bpw tiers),
+the lever cannot move PPL-per-bpw. Fixes landed en route: empty-`mu`
+defaulting for calib-missing experts (was SIGSEGV in δ-form route),
+parallel `pack_down` (lazy pack was ~2.5 cores; now ~11), down-tier
+counters (`pred_down_hq/lq`).
 
 - **DNA-skip combination:** inactive neurons need not touch LQ at
   all — emit the "neutral" value `muᵢ` (δ=0 in down form) instead of
