@@ -163,6 +163,15 @@ struct llama_dna_layer {
     std::vector<uint8_t> down_scales_lq;
     std::vector<float> down_sigma; // [n_ff]
     size_t down_blocks_per_neuron = 0;
+    // Step-4b tier formats (LLAMA_DNP_DOWN_HQ_FMT/LQ_FMT): Q5_K HQ tier and
+    // IQ1_S LQ tier (flat unit imatrix at pack), each [n_ff][row_size] with
+    // 256-weight blocks over the (padded) output dim. down_packed marks a
+    // completed pack in any format (lazy-pack guard).
+    std::vector<uint8_t> down_q5k;   // GGML_TYPE_Q5_K blocks (HQ tier)
+    std::vector<uint8_t> down_iq1s;  // GGML_TYPE_IQ1_S blocks (LQ tier)
+    size_t down_q5k_row_size = 0;
+    size_t down_iq1s_row_size = 0;
+    bool down_packed = false;
 
     float m_est = 0.0f; // mean |g~|
 
@@ -968,12 +977,18 @@ static void llama_dna_pack_down(llama_dna_layer & L) {
     L.c0.assign(L.n_embd, 0.0f);
     const size_t padded_n_weights =
         L.down_blocks_per_neuron * DNA_IQ3_CXS2_WEIGHTS_PER_LINE;
-    L.down_blocks.resize((size_t) L.n_ff * L.down_blocks_per_neuron);
-    L.down_scales.resize((size_t) L.n_ff * 8);
+    const bool hq_cxs2 = L.params->down_hq_type == GGML_TYPE_IQ3_CXS2;
+    if (hq_cxs2) {
+        L.down_blocks.resize((size_t) L.n_ff * L.down_blocks_per_neuron);
+        L.down_scales.resize((size_t) L.n_ff * 8);
+    }
     const bool pack_lq = L.params->down_ladder && L.down_lq != nullptr;
+    const bool lq_cxs2 = pack_lq && L.params->down_lq_type == GGML_TYPE_IQ3_CXS2;
     if (pack_lq) {
-        L.down_blocks_lq.resize((size_t) L.n_ff * L.down_blocks_per_neuron);
-        L.down_scales_lq.resize((size_t) L.n_ff * 8);
+        if (lq_cxs2) {
+            L.down_blocks_lq.resize((size_t) L.n_ff * L.down_blocks_per_neuron);
+            L.down_scales_lq.resize((size_t) L.n_ff * 8);
+        }
         L.down_sigma.assign((size_t) L.n_ff, 0.0f);
     }
 
@@ -1086,10 +1101,48 @@ static void llama_dna_pack_down(llama_dna_layer & L) {
             }
         }, L.n_ff);
     };
-    pack_tier(down_scaled_t, L.down_blocks, L.down_scales);
-    if (pack_lq) {
+    if (hq_cxs2) {
+        pack_tier(down_scaled_t, L.down_blocks, L.down_scales);
+    }
+    if (lq_cxs2) {
         pack_tier(down_scaled_t_lq, L.down_blocks_lq, L.down_scales_lq);
     }
+    // Step-4b block tiers: Q5_K HQ (ref quantizer, no imatrix) and IQ1_S LQ
+    // (flat unit imatrix), 256-weight blocks over the output dim padded to
+    // a multiple of 256. Skipped silently when the padded length is not
+    // block-aligned (op_* falls back to the CXS2 path).
+    const size_t down_padded_n = ((size_t) L.n_embd + 255) / 256 * 256;
+    auto pack_block_tier = [&](enum ggml_type type,
+                               const std::vector<ggml_fp16_t> & t,
+                               std::vector<uint8_t> & dst,
+                               size_t & row_size) {
+        if (down_padded_n == 0) { return; }
+        row_size = ggml_row_size(type, down_padded_n);
+        dst.assign((size_t) L.n_ff * row_size, 0);
+        std::vector<float> flat_imatrix;
+        if (llama_dna_uses_flat_imatrix(type)) {
+            flat_imatrix.assign(down_padded_n, 1.0f);
+        }
+        run_parallel([&](int64_t i0, int64_t i1) {
+            std::vector<float> quant_row(down_padded_n, 0.0f);
+            for (int64_t i = i0; i < i1; ++i) {
+                llama_dna_f16_to_f32(t.data() + (size_t) i * L.n_embd,
+                                     quant_row.data(), (int) L.n_embd);
+                std::fill(quant_row.begin() + L.n_embd, quant_row.end(), 0.0f);
+                ggml_quantize_chunk(type, quant_row.data(),
+                                    dst.data() + (size_t) i * row_size,
+                                    0, 1, (int64_t) down_padded_n,
+                                    flat_imatrix.empty() ? nullptr : flat_imatrix.data());
+            }
+        }, L.n_ff);
+    };
+    if (L.params->down_hq_type == GGML_TYPE_Q5_K && down_padded_n % 256 == 0) {
+        pack_block_tier(GGML_TYPE_Q5_K, down_scaled_t, L.down_q5k, L.down_q5k_row_size);
+    }
+    if (pack_lq && L.params->down_lq_type == GGML_TYPE_IQ1_S && down_padded_n % 256 == 0) {
+        pack_block_tier(GGML_TYPE_IQ1_S, down_scaled_t_lq, L.down_iq1s, L.down_iq1s_row_size);
+    }
+    L.down_packed = true;
 }
 
 // Lazy pack trigger for calib-loaded predict layers (see init note).
@@ -1099,10 +1152,10 @@ static void llama_dna_pack_down(llama_dna_layer & L) {
 // minutes of stall + transient anon-RAM blowup.
 static inline void llama_dna_ensure_down_packed(llama_dna_layer & L) {
     if (!L.params) { return; }
-    if (L.params->down_ladder && L.down && L.down_blocks.empty() &&
+    if (L.params->down_ladder && L.down && !L.down_packed &&
         L.down_blocks_per_neuron > 0 && !L.mu.empty()) {
         std::lock_guard<std::mutex> lock(L.down_pack_mutex);
-        if (L.down_blocks.empty()) {
+        if (!L.down_packed) {
             llama_dna_pack_down(L);
         }
     }
@@ -1181,17 +1234,22 @@ static void llama_dna_finalize_bias(llama_dna_layer & L) {
     llama_dna_pack_down(L);
 
     const size_t down_bytes =
-        L.down_blocks.size() * sizeof(dna_iq3_cxs2_block) + L.down_scales.size();
+        L.down_blocks.size() * sizeof(dna_iq3_cxs2_block) + L.down_scales.size()
+        + L.down_blocks_lq.size() * sizeof(dna_iq3_cxs2_block) + L.down_scales_lq.size()
+        + L.down_q5k.size() + L.down_iq1s.size();
+    const char * down_fmt = L.params->down_hq_type == GGML_TYPE_Q5_K ? "Q5_K"
+                          : L.params->down_lq_type == GGML_TYPE_IQ1_S ? "IQ1_S"
+                          : "IQ3_CXS2";
     if (L.is_moe) {
-        LLAMA_LOG_ERROR("%s: layer %3d expert %d: bias over %u tokens: active = %.1f%%, energy(active) = %.1f%%, energy(bias) = %.1f%%, band scale = %.3f, down IQ3_CXS2 = %.1f MiB (%.3f bpw)\n",
+        LLAMA_LOG_ERROR("%s: layer %3d expert %d: bias over %u tokens: active = %.1f%%, energy(active) = %.1f%%, energy(bias) = %.1f%%, band scale = %.3f, down %s = %.1f MiB (%.3f bpw)\n",
                 __func__, L.il, L.expert, L.n_tok, 100.0*act_frac,
                 100.0*sum_h2_act / std::max(sum_h2, 1e-30), 100.0*sum_h2_mu / std::max(sum_h2, 1e-30),
-                band_scale, down_bytes / (1024.0*1024.0), 8.0 * down_bytes / ((double) L.n_ff * L.n_embd));
+                band_scale, down_fmt, down_bytes / (1024.0*1024.0), 8.0 * down_bytes / ((double) L.n_ff * L.n_embd));
     } else {
-        LLAMA_LOG_ERROR("%s: layer %3d: bias over %u tokens: active = %.1f%%, energy(active) = %.1f%%, energy(bias) = %.1f%%, band scale = %.3f, down IQ3_CXS2 = %.1f MiB (%.3f bpw)\n",
+        LLAMA_LOG_ERROR("%s: layer %3d: bias over %u tokens: active = %.1f%%, energy(active) = %.1f%%, energy(bias) = %.1f%%, band scale = %.3f, down %s = %.1f MiB (%.3f bpw)\n",
                 __func__, L.il, L.n_tok, 100.0*act_frac,
                 100.0*sum_h2_act / std::max(sum_h2, 1e-30), 100.0*sum_h2_mu / std::max(sum_h2, 1e-30),
-                band_scale, down_bytes / (1024.0*1024.0), 8.0 * down_bytes / ((double) L.n_ff * L.n_embd));
+                band_scale, down_fmt, down_bytes / (1024.0*1024.0), 8.0 * down_bytes / ((double) L.n_ff * L.n_embd));
     }
 
     std::vector<float>().swap(L.res);
@@ -1290,6 +1348,16 @@ llama_dna_params llama_dna_params::from_env() {
     p.up_tol    = llama_dna_env_float("LLAMA_DNP_UP_TOL", p.up_tol);
     p.down_ladder = llama_dna_env_int("LLAMA_DNP_DOWN_LADDER", p.down_ladder ? 1 : 0) != 0;
     p.down_tol2   = llama_dna_env_float("LLAMA_DNP_DOWN_TOL2", p.down_tol2);
+    if (const char * v = getenv("LLAMA_DNP_DOWN_HQ_FMT"); v && *v) {
+        if (std::strcmp(v, "q5_k") == 0)       { p.down_hq_type = GGML_TYPE_Q5_K; }
+        else if (std::strcmp(v, "iq3_cxs2") == 0) { p.down_hq_type = GGML_TYPE_IQ3_CXS2; }
+        else { throw std::runtime_error("DNP: LLAMA_DNP_DOWN_HQ_FMT must be q5_k or iq3_cxs2"); }
+    }
+    if (const char * v = getenv("LLAMA_DNP_DOWN_LQ_FMT"); v && *v) {
+        if (std::strcmp(v, "iq1_s") == 0)      { p.down_lq_type = GGML_TYPE_IQ1_S; }
+        else if (std::strcmp(v, "iq3_cxs2") == 0) { p.down_lq_type = GGML_TYPE_IQ3_CXS2; }
+        else { throw std::runtime_error("DNP: LLAMA_DNP_DOWN_LQ_FMT must be iq1_s or iq3_cxs2"); }
+    }
     if (const char * v = getenv("LLAMA_DNA_PRED"); v && *v) {
         p.set_pred_from_name(v);
     }
@@ -3105,9 +3173,69 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
     }
 }
 
+// Step-4b: any sparse-down tier packed (CXS2 or block formats)
+static inline bool llama_dna_down_any_packed(const llama_dna_layer & L) {
+    return !L.down_blocks.empty() || !L.down_blocks_lq.empty() ||
+           !L.down_q5k.empty() || !L.down_iq1s.empty();
+}
+
+// C-only sparse-down accumulate for block tiers (Q5_K HQ / IQ1_S LQ):
+// adds act * dequantized neuron column over [j_offset, j_offset+j_count)
+// into tile_accum (indexed from 0). Blocks are 256 weights over the
+// output dim; rows are [n_ff][row_size] ggml-layout blocks.
+static void llama_dna_down_add_block_tier(
+        float * tile_accum, size_t j_offset, size_t j_count,
+        const dna_iq3_cxs2_active_neuron * neurons, size_t n,
+        const uint8_t * data, size_t row_size, enum ggml_type type) {
+    const ggml_to_float_t to_float = ggml_get_type_traits(type)->to_float;
+    GGML_ASSERT(to_float);
+    const size_t bsz = ggml_row_size(type, 256);
+    alignas(64) float buf[256];
+    const size_t b0 = j_offset / 256;
+    const size_t b1 = (j_offset + j_count - 1) / 256;
+    for (size_t k = 0; k < n; ++k) {
+        const uint8_t * row = data + (size_t) neurons[k].index * row_size;
+        const float a = neurons[k].activation;
+        for (size_t b = b0; b <= b1; ++b) {
+            to_float(row + b * bsz, buf, 256);
+            const size_t o = b * 256;
+            const size_t lo = std::max(j_offset, o);
+            const size_t hi = std::min(j_offset + j_count, o + 256);
+            for (size_t j = lo; j < hi; ++j) {
+                tile_accum[j - j_offset] += a * buf[j - o];
+            }
+        }
+    }
+}
+
+// Accumulate one tier (HQ list or LQ list) into a 160-wide tile, choosing
+// the block-format generic path or the CXS2 tile kernel by packed buffers.
+static inline void llama_dna_down_add_tier(
+        float * tile_accum, size_t tile, size_t j_offset, size_t j_count,
+        size_t n_subblocks,
+        const dna_iq3_cxs2_active_neuron * neurons, size_t n,
+        const llama_dna_layer & L, bool is_lq) {
+    if (n == 0) { return; }
+    if (!is_lq && !L.down_q5k.empty()) {
+        llama_dna_down_add_block_tier(tile_accum, j_offset, j_count, neurons, n,
+                L.down_q5k.data(), L.down_q5k_row_size, GGML_TYPE_Q5_K);
+    } else if (is_lq && !L.down_iq1s.empty()) {
+        llama_dna_down_add_block_tier(tile_accum, j_offset, j_count, neurons, n,
+                L.down_iq1s.data(), L.down_iq1s_row_size, GGML_TYPE_IQ1_S);
+    } else if (is_lq && !L.down_blocks_lq.empty()) {
+        dna_iq3_cxs2_down_tile_accum(tile_accum, neurons, n, tile,
+                L.down_blocks_per_neuron, L.down_blocks_lq.data(),
+                L.down_scales_lq.data(), n_subblocks);
+    } else if (!is_lq && !L.down_blocks.empty()) {
+        dna_iq3_cxs2_down_tile_accum(tile_accum, neurons, n, tile,
+                L.down_blocks_per_neuron, L.down_blocks.data(),
+                L.down_scales.data(), n_subblocks);
+    }
+}
+
 void llama_dna::op_down(ggml_tensor * dst, int ith, int nth, void * userdata) {
     llama_dna_layer & L = *(llama_dna_layer *) userdata;
-    if (L.c0.empty() || L.down_blocks.empty()) {
+    if (L.c0.empty() || !llama_dna_down_any_packed(L)) {
         // sparse down not packed for this layer (e.g. calib-loaded
         // predictor without the ladder pack): emit zeros rather than
         // dereferencing empty buffers.
@@ -3139,7 +3267,7 @@ void llama_dna::op_down(ggml_tensor * dst, int ith, int nth, void * userdata) {
         float       * y = (float *) ((char *) dst->data + t*dst->nb[1]);
 
         active_neurons.clear();
-        if (L.params->down_ladder && !L.down_blocks_lq.empty()) {
+        if (L.params->down_ladder && (!L.down_iq1s.empty() || !L.down_blocks_lq.empty())) {
             // tier partition: HQ iff |delta| * sigma_down,i > tol2
             thread_local std::vector<dna_iq3_cxs2_active_neuron> lq_neurons;
             lq_neurons.clear();
@@ -3164,19 +3292,27 @@ void llama_dna::op_down(ggml_tensor * dst, int ith, int nth, void * userdata) {
                                            DNA_IQ3_CXS2_WEIGHTS_PER_SUBBLOCK;
                 memcpy(tile_accum, L.c0.data() + j_offset, j_count * sizeof(float));
                 std::fill(tile_accum + j_count, tile_accum + DNA_IQ3_CXS2_WEIGHTS_PER_LINE, 0.0f);
+                if (L.down_q5k.empty() && L.down_iq1s.empty()) {
 #if defined(LLAMA_DNA_X86)
-                if (g_x86_fast) {
-                    dna_iq3_cxs2_down_tile_accum_avx2(tile_accum, active_neurons.data(), active_neurons.size(),
-                        tile, L.down_blocks_per_neuron, L.down_blocks.data(), L.down_scales.data(), n_subblocks);
-                    dna_iq3_cxs2_down_tile_accum_avx2(tile_accum, lq_neurons.data(), lq_neurons.size(),
-                        tile, L.down_blocks_per_neuron, L.down_blocks_lq.data(), L.down_scales_lq.data(), n_subblocks);
-                } else
+                    if (g_x86_fast) {
+                        dna_iq3_cxs2_down_tile_accum_avx2(tile_accum, active_neurons.data(), active_neurons.size(),
+                            tile, L.down_blocks_per_neuron, L.down_blocks.data(), L.down_scales.data(), n_subblocks);
+                        dna_iq3_cxs2_down_tile_accum_avx2(tile_accum, lq_neurons.data(), lq_neurons.size(),
+                            tile, L.down_blocks_per_neuron, L.down_blocks_lq.data(), L.down_scales_lq.data(), n_subblocks);
+                    } else
 #endif
-                {
-                    dna_iq3_cxs2_down_tile_accum(tile_accum, active_neurons.data(), active_neurons.size(),
-                        tile, L.down_blocks_per_neuron, L.down_blocks.data(), L.down_scales.data(), n_subblocks);
-                    dna_iq3_cxs2_down_tile_accum(tile_accum, lq_neurons.data(), lq_neurons.size(),
-                        tile, L.down_blocks_per_neuron, L.down_blocks_lq.data(), L.down_scales_lq.data(), n_subblocks);
+                    {
+                        dna_iq3_cxs2_down_tile_accum(tile_accum, active_neurons.data(), active_neurons.size(),
+                            tile, L.down_blocks_per_neuron, L.down_blocks.data(), L.down_scales.data(), n_subblocks);
+                        dna_iq3_cxs2_down_tile_accum(tile_accum, lq_neurons.data(), lq_neurons.size(),
+                            tile, L.down_blocks_per_neuron, L.down_blocks_lq.data(), L.down_scales_lq.data(), n_subblocks);
+                    }
+                } else {
+                    // C-only block-tier dispatch (Q5_K HQ / IQ1_S LQ).
+                    llama_dna_down_add_tier(tile_accum, tile, j_offset, j_count, n_subblocks,
+                            active_neurons.data(), active_neurons.size(), L, false);
+                    llama_dna_down_add_tier(tile_accum, tile, j_offset, j_count, n_subblocks,
+                            lq_neurons.data(), lq_neurons.size(), L, true);
                 }
                 memcpy(y + j_offset, tile_accum, j_count * sizeof(float));
             }
@@ -3209,8 +3345,13 @@ void llama_dna::op_down(ggml_tensor * dst, int ith, int nth, void * userdata) {
                       tile_accum + DNA_IQ3_CXS2_WEIGHTS_PER_LINE,
                       0.0f);
 
+            if (!L.down_q5k.empty()) {
+                llama_dna_down_add_block_tier(tile_accum, j_offset, j_count,
+                        active_neurons.data(), active_neurons.size(),
+                        L.down_q5k.data(), L.down_q5k_row_size, GGML_TYPE_Q5_K);
+            }
 #if defined(LLAMA_DNA_X86)
-            if (g_x86_fast) {
+            else if (g_x86_fast) {
                 dna_iq3_cxs2_down_tile_accum_avx2(
                     tile_accum,
                     active_neurons.data(),
@@ -3654,7 +3795,7 @@ void llama_dna::op_expert_down(ggml_tensor * dst, int ith, int nth, void * userd
                 continue;
             }
             llama_dna_layer * L = M.experts[e];
-            if (!L || L->c0.empty() || L->down_blocks.empty()) {
+            if (!L || L->c0.empty() || !llama_dna_down_any_packed(*L)) {
                 continue; // unpacked sparse down (see op_down guard)
             }
 
@@ -3671,7 +3812,7 @@ void llama_dna::op_expert_down(ggml_tensor * dst, int ith, int nth, void * userd
                 }
             }
             // Step-4: split into HQ/LQ tiers when the ladder is packed.
-            if (L->params->down_ladder && !L->down_blocks_lq.empty()) {
+            if (L->params->down_ladder && (!L->down_iq1s.empty() || !L->down_blocks_lq.empty())) {
                 auto & lq_active = active_by_slot_lq[s];
                 lq_active.clear();
                 size_t w = 0;
@@ -3728,8 +3869,15 @@ void llama_dna::op_expert_down(ggml_tensor * dst, int ith, int nth, void * userd
                     tile_accum[j] += weight * L->c0[j_offset + j];
                 }
 
+                if (!L->down_q5k.empty() || !L->down_iq1s.empty()) {
+                    // C-only block-tier dispatch (Q5_K HQ / IQ1_S LQ).
+                    llama_dna_down_add_tier(tile_accum, tile, j_offset, j_count, n_subblocks,
+                            active_by_slot[s].data(), active_by_slot[s].size(), *L, false);
+                    llama_dna_down_add_tier(tile_accum, tile, j_offset, j_count, n_subblocks,
+                            active_by_slot_lq[s].data(), active_by_slot_lq[s].size(), *L, true);
+                }
 #if defined(LLAMA_DNA_X86)
-                if (g_x86_fast) {
+                else if (g_x86_fast) {
                     dna_iq3_cxs2_down_tile_accum_avx2(
                         tile_accum,
                         active_by_slot[s].data(),

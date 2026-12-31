@@ -119,6 +119,8 @@ struct llama_dna_params {
     float       up_tol    = 0.0f;  // LLAMA_DNP_UP_TOL: max expected |delta h| RMS to accept a cheaper up tier (0 = ladder off)
     bool        down_ladder = false; // LLAMA_DNP_DOWN_LADDER: transposed dual-pack down; HQ iff |delta|*sigma_down > tol2 (see below)
     float       down_tol2   = 0.0f;  // LLAMA_DNP_DOWN_TOL2: accept LQ down iff |delta|*sigma_down,i <= tol2 (0 = all HQ)
+    enum ggml_type down_hq_type = GGML_TYPE_Q5_K;     // LLAMA_DNP_DOWN_HQ_FMT: sparse HQ down format (q5_k|iq3_cxs2)
+    enum ggml_type down_lq_type = GGML_TYPE_IQ1_S;    // LLAMA_DNP_DOWN_LQ_FMT: sparse LQ down format (iq1_s|iq3_cxs2)
     uint32_t dnp_wait     = 1;     // DNP-only HQ-first latch: consecutive inactive tokens before LQ
     float    thresh     = 0.5f;  // dead zone half-width, in units of mean |g~| or per-neuron std (see zmode)
     uint32_t n_calib    = 256;   // calibration tokens per phase (calibration runs on the first tokens of inference)
@@ -132,7 +134,7 @@ struct llama_dna_params {
     enum llama_dna_pred_kind pred_kind = LLAMA_DNA_PRED_QUANT;
     enum ggml_type           pred_type = GGML_TYPE_IQ4_XS; // quant predictor type
 
-    // env: LLAMA_DNA_T, LLAMA_DNA_CALIB, LLAMA_DNA_MIN_ACTIVE, LLAMA_DNA_ZMODE, LLAMA_DNA_MAX_BATCH, LLAMA_DNA_VERBOSE, LLAMA_DNA_PRED, LLAMA_DNP_SKIP_UP_LQ, LLAMA_DNP_T, LLAMA_DNP_WAIT, LLAMA_DNP_R, LLAMA_DNP_CALIB_SAVE, LLAMA_DNP_CALIB_LOAD, LLAMA_DNP_ABLATE, LLAMA_DNP_BORDER_LO, LLAMA_DNP_BORDER_HI, LLAMA_DNP_POST_Z, LLAMA_DNP_POST_W, LLAMA_DNP_UP_LADDER, LLAMA_DNP_UP_TOL, LLAMA_DNP_DOWN_LADDER, LLAMA_DNP_DOWN_TOL2
+    // env: LLAMA_DNA_T, LLAMA_DNA_CALIB, LLAMA_DNA_MIN_ACTIVE, LLAMA_DNA_ZMODE, LLAMA_DNA_MAX_BATCH, LLAMA_DNA_VERBOSE, LLAMA_DNA_PRED, LLAMA_DNP_SKIP_UP_LQ, LLAMA_DNP_T, LLAMA_DNP_WAIT, LLAMA_DNP_R, LLAMA_DNP_CALIB_SAVE, LLAMA_DNP_CALIB_LOAD, LLAMA_DNP_ABLATE, LLAMA_DNP_BORDER_LO, LLAMA_DNP_BORDER_HI, LLAMA_DNP_POST_Z, LLAMA_DNP_POST_W, LLAMA_DNP_UP_LADDER, LLAMA_DNP_UP_TOL, LLAMA_DNP_DOWN_LADDER, LLAMA_DNP_DOWN_TOL2, LLAMA_DNP_DOWN_HQ_FMT, LLAMA_DNP_DOWN_LQ_FMT
     static llama_dna_params from_env();
 
     // select the predictor by name (ggml type name); throws std::runtime_error on unknown names
