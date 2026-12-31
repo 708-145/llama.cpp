@@ -602,6 +602,42 @@ experiments remain closed. DNA unit tests
 (`test-dna-lifecycle/-context-phase/-nodown/-iq3`, `test-dnp-*`) pass
 with the new default tier.
 
+**Step-4c results** (by-active partition behind
+`LLAMA_DNP_DOWN_BY_ACTIVE=1`: route records per-neuron tier —
+route-active → HQ down tier, route-inactive *computed* (LQ up) →
+LQ down tier; overrides the score split; downHQ share 40.3% =
+route-active share; 1-chunk, same calib/borderline):
+
+| Case | HQ tier / LQ tier | PPL | eff. bpw |
+|---|---|---:|---:|
+| byactive CXS2/CXS2 | IQ3_CXS2 / IQ3_CXS2 | 4.4388 | 2.97 |
+| byactive Q5_K/CXS2 | Q5_K / IQ3_CXS2 | 4.6925 | 3.20 |
+| byactive Q5_K/IQ1_S | Q5_K / IQ1_S | 6.6204 | 2.95 |
+| byactive CXS2/IQ1_S | IQ3_CXS2 / IQ1_S | 6.6631 | 2.63 |
+| ref dense nodown | dense HQ down | 4.3421 | 3.44 |
+| ref all-CXS2 (score tol0) | IQ3_CXS2 all | 4.5974 | 2.97 |
+| ref score-mix 0.02 | Q5_K/IQ1_S score | 5.7928 | 2.52 |
+
+**Verdict: by-active works with an MQ-grade inactive tier, fails
+with IQ1_S — and adds nothing over dense.** Route-inactive δ's are
+small, so MQ (CXS2) columns for them cost ~nothing: byactive
+CXS2/CXS2 (4.4388 @ 2.97) matches dense nodown (4.3421 @ 3.44)
+within noise and nominally beats all-HQ-CXS2 — but both tiers are
+3.20 bpw, so this is the Step-4 equal-bpw situation again: quality
+recovered, no bytes saved. With IQ1_S as the inactive tier it is
+*worse* than score-mode mixing (6.62–6.66 vs 5.7928): route-inactive
+≠ unimportant — inactive neurons still carry large δ (they were
+computed via LQ up precisely because δ ≠ 0), so by-active selects
+exactly the worst neurons for the bad tier, whereas the
+`|δ|·σ_down` score selects for tiny δ. Q5_K vs CXS2 as the active
+tier is a wash with IQ1_S below (6.6204 vs 6.6631) and a loss with
+CXS2 below (byactive Q5_K/CXS2 4.6925 @ 3.20 vs CXS2/CXS2 4.4388
+@ 2.97) — the active-tier problem is the δ-form column
+requantization, not bit width, and Q5_K columns of the Q4_K_XL
+source are consistently worse than CXS2 columns. Net: no partition
+of {dense, Q5_K, CXS2, IQ1_S} × {score, by-active} beats the dense
+nodown front; sparse-down line closed.
+
 - **DNA-skip combination:** inactive neurons need not touch LQ at
   all — emit the "neutral" value `muᵢ` (δ=0 in down form) instead of
   `silu(ĝ)·û_LQ`. The σᵢ model predicts exactly when the LQ estimate

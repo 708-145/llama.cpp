@@ -172,6 +172,10 @@ struct llama_dna_layer {
     size_t down_q5k_row_size = 0;
     size_t down_iq1s_row_size = 0;
     bool down_packed = false;
+    // LLAMA_DNP_DOWN_BY_ACTIVE: per-neuron tier from the last route pass
+    // (1 = route-active -> HQ tier, 0 = route-inactive computed -> LQ tier).
+    // Written by route threads (disjoint neurons), read by op_down.
+    std::vector<uint8_t> down_tier;
 
     float m_est = 0.0f; // mean |g~|
 
@@ -1142,6 +1146,9 @@ static void llama_dna_pack_down(llama_dna_layer & L) {
     if (pack_lq && L.params->down_lq_type == GGML_TYPE_IQ1_S && down_padded_n % 256 == 0) {
         pack_block_tier(GGML_TYPE_IQ1_S, down_scaled_t_lq, L.down_iq1s, L.down_iq1s_row_size);
     }
+    if (L.params->down_by_active) {
+        L.down_tier.assign((size_t) L.n_ff, 1);
+    }
     L.down_packed = true;
 }
 
@@ -1358,6 +1365,7 @@ llama_dna_params llama_dna_params::from_env() {
         else if (std::strcmp(v, "iq3_cxs2") == 0) { p.down_lq_type = GGML_TYPE_IQ3_CXS2; }
         else { throw std::runtime_error("DNP: LLAMA_DNP_DOWN_LQ_FMT must be iq1_s or iq3_cxs2"); }
     }
+    p.down_by_active = llama_dna_env_int("LLAMA_DNP_DOWN_BY_ACTIVE", p.down_by_active ? 1 : 0) != 0;
     if (const char * v = getenv("LLAMA_DNA_PRED"); v && *v) {
         p.set_pred_from_name(v);
     }
@@ -3009,6 +3017,9 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
             u *= L.up_s;
             const float h = llama_dna_act(L.act, g) * u;
             out[i] = (L.params->nodown && !L.params->down_ladder) ? h : h - L.mu[(size_t) i];
+            if (L.params->down_by_active && (int64_t) L.down_tier.size() == L.n_ff) {
+                L.down_tier[(size_t) i] = is_active ? 1 : 0;
+            }
             n_active += is_active;
             n_up++;
         }
@@ -3268,13 +3279,24 @@ void llama_dna::op_down(ggml_tensor * dst, int ith, int nth, void * userdata) {
 
         active_neurons.clear();
         if (L.params->down_ladder && (!L.down_iq1s.empty() || !L.down_blocks_lq.empty())) {
-            // tier partition: HQ iff |delta| * sigma_down,i > tol2
+            // tier partition: by-active mode (LLAMA_DNP_DOWN_BY_ACTIVE):
+            // HQ tier for route-active neurons (down_tier==1, written by
+            // route), LQ tier for route-inactive computed neurons.
+            // Score mode: HQ iff |delta| * sigma_down,i > tol2.
             thread_local std::vector<dna_iq3_cxs2_active_neuron> lq_neurons;
             lq_neurons.clear();
+            const bool by_active = L.params->down_by_active &&
+                (int64_t) L.down_tier.size() == L.n_ff;
             for (int64_t i = 0; i < L.n_ff; ++i) {
                 if (d[i] == 0.0f) { continue; }
-                const double score = fabs((double) d[i]) * (double) L.down_sigma[(size_t) i];
-                if (score <= (double) L.params->down_tol2) {
+                bool use_lq;
+                if (by_active) {
+                    use_lq = L.down_tier[(size_t) i] == 0;
+                } else {
+                    const double score = fabs((double) d[i]) * (double) L.down_sigma[(size_t) i];
+                    use_lq = score <= (double) L.params->down_tol2;
+                }
+                if (use_lq) {
                     lq_neurons.push_back({ (int32_t) i, d[i] });
                 } else {
                     active_neurons.push_back({ (int32_t) i, d[i] });
@@ -3696,6 +3718,9 @@ void llama_dna::op_expert_route(ggml_tensor * dst, int ith, int nth, void * user
                     u *= L->up_s;
                     const float h = llama_dna_act(L->act, g) * u;
                     out[i] = (L->params->nodown && !L->params->down_ladder) ? h : h - L->mu[(size_t) i];
+                    if (L->params->down_by_active && (int64_t) L->down_tier.size() == L->n_ff) {
+                        L->down_tier[(size_t) i] = is_active ? 1 : 0;
+                    }
                     n_active += is_active;
                     n_up++;
                 }
@@ -3816,11 +3841,19 @@ void llama_dna::op_expert_down(ggml_tensor * dst, int ith, int nth, void * userd
                 auto & lq_active = active_by_slot_lq[s];
                 lq_active.clear();
                 size_t w = 0;
+                const bool by_active = L->params->down_by_active &&
+                    (int64_t) L->down_tier.size() == L->n_ff;
                 for (size_t r = 0; r < active.size(); ++r) {
                     const int32_t idx = active[r].index;
                     const float aval = active[r].activation; // weight * delta
-                    const double score = fabs((double) aval) * (double) L->down_sigma[(size_t) idx];
-                    if (score <= (double) L->params->down_tol2) {
+                    bool use_lq;
+                    if (by_active) {
+                        use_lq = L->down_tier[(size_t) idx] == 0;
+                    } else {
+                        const double score = fabs((double) aval) * (double) L->down_sigma[(size_t) idx];
+                        use_lq = score <= (double) L->params->down_tol2;
+                    }
+                    if (use_lq) {
                         lq_active.push_back(active[r]);
                     } else {
                         active[w++] = active[r];
