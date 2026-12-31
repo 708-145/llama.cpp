@@ -569,6 +569,39 @@ defaulting for calib-missing experts (was SIGSEGV in δ-form route),
 parallel `pack_down` (lazy pack was ~2.5 cores; now ~11), down-tier
 counters (`pred_down_hq/lq`).
 
+**Step-4b results** (true-bpw tiers: HQ sparse down = Q5_K via
+`ggml_quantize_chunk` ref path, LQ sparse down = IQ1_S via flat unit
+imatrix, MQ reference = IQ3_CXS2 both tiers; env
+`LLAMA_DNP_DOWN_HQ_FMT=q5_k|iq3_cxs2`,
+`LLAMA_DNP_DOWN_LQ_FMT=iq1_s|iq3_cxs2`; C-only generic accum via ggml
+`to_float` per 256-block; WikiText-2 1-chunk, borderline [0.8, 1.25],
+`qwen35-up.calib`; gate/up mix ≈ HQ 39.6% / LQ 57.4% / border 3.0% in
+all sparse cases; eff. bpw = gate/up part (×⅔) + down tier (×⅓)):
+
+| Case | Down format | PPL | downHQ share | eff. bpw |
+|---|---|---:|---:|---:|
+| nodown-base (dense HQ down) | Q4_K_XL dense | 4.3421 | — | 3.44 |
+| mq-allhq (all CXS2) | IQ3_CXS2 3.20 bpw | 4.5974 | 100% HQ | 2.97 |
+| hq-allhq (all Q5_K) | Q5_K 5.50 bpw | 4.7314 | 100% HQ | 3.73 |
+| mix tol2 0.02 | Q5_K/IQ1_S | 5.7928 | 7.4% | 2.52 |
+| mix tol2 0.1 | Q5_K/IQ1_S | 6.2608 | 0.5% | 2.44 |
+| lq-alllq (all IQ1_S) | IQ1_S 1.5625 bpw | 8.5384 | 0% | 2.42 |
+
+**Verdict: tiered sparse down is dominated on both ends — stop.**
+(1) Pure Q5_K sparse down is *worse* than dense HQ down (4.7314 vs
+4.3421) at *higher* eff. bpw (3.73 vs 3.44): the transposed δ-form
+path itself costs quality, and requantizing the already-quantized
+Q4_K_XL down source into Q5_K columns doesn't recover it — sparse
+Q5_K even loses to sparse CXS2 (4.5974 @ 2.97). (2) Pure IQ1_S
+sparse down is catastrophic (8.5384): down-column error at 1.56 bpw
+dominates everything; no usable low-bit sparse down exists. (3) Mix
+points interpolate but stay dominated by the nodown→MQ front.
+Implementation kept behind the env knobs (default HQ=Q5_K/LQ=IQ1_S
+when the ladder is on; non-ladder DNA unchanged); sparse-down
+experiments remain closed. DNA unit tests
+(`test-dna-lifecycle/-context-phase/-nodown/-iq3`, `test-dnp-*`) pass
+with the new default tier.
+
 - **DNA-skip combination:** inactive neurons need not touch LQ at
   all — emit the "neutral" value `muᵢ` (δ=0 in down form) instead of
   `silu(ĝ)·û_LQ`. The σᵢ model predicts exactly when the LQ estimate
