@@ -727,6 +727,8 @@ llama_context::llama_context(
             dna_params.has_dnp_lq = model_lq != nullptr;
             dna_params.dnp_only = model_lq != nullptr && !params.dna;
             if (model_lq) {
+                // down ladder needs the sparse transposed down path; the
+                // graph consults use_nodown() so nodown stays set here.
                 dna_params.nodown = true;
                 dna_params.max_batch = 1;
             }

@@ -153,6 +153,14 @@ struct llama_dna_layer {
     std::vector<float>       c0;      // [n_embd] down projection of mu
     std::vector<dna_iq3_cxs2_block> down_blocks; // [n_ff][down_blocks_per_neuron]
     std::vector<uint8_t> down_scales;            // [n_ff][8] E5M3 scale table
+    // Step-4 down ladder: LQ down tensor (paired like gate_lq; nullptr =
+    // no LQ tier), its dual-packed IQ3_CXS2 blocks, and per-neuron
+    // sigma_down = ||col_HQ - col_LQ|| (scaled units, static at pack time).
+    const ggml_tensor * down_lq = nullptr;
+    float down_s_lq = 1.0f; // LQ down per-tensor scalar (1.0 = absent tensor)
+    std::vector<dna_iq3_cxs2_block> down_blocks_lq;
+    std::vector<uint8_t> down_scales_lq;
+    std::vector<float> down_sigma; // [n_ff]
     size_t down_blocks_per_neuron = 0;
 
     float m_est = 0.0f; // mean |g~|
@@ -164,6 +172,7 @@ struct llama_dna_layer {
     std::atomic<uint64_t> pred_mu{0};  // DNP: inactive neurons skipped via mu (skip_up_lq)
     std::atomic<uint64_t> pred_border{0}; // extra HQ gate dots (borderline recompute, ablate=5)
     std::atomic<uint64_t> pred_mq{0};     // MQ gate dots (ablate=6 routing estimator)
+    std::mutex down_pack_mutex;           // serializes lazy sparse-down pack (Step-4)
     std::atomic<uint64_t> meas_mlp_up{0};
     std::atomic<uint64_t> meas_mlp_gate{0};
     std::atomic<uint64_t> meas_mlp_down{0};
@@ -366,6 +375,25 @@ static void llama_dna_down_row_to_float(
     const ggml_type_traits * tr = ggml_get_type_traits(L.down->type);
     GGML_ASSERT(tr->to_float);
     tr->to_float(src, dst, L.down->ne[0]);
+}
+
+// LQ counterpart of llama_dna_down_row_to_float (down output row j).
+static void llama_dna_down_lq_row_to_float(
+    const llama_dna_layer & L,
+    int64_t                 row,
+    float                 * dst)
+{
+    const ggml_tensor * dw = L.down_lq;
+    const size_t expert_offset = L.is_moe ? (size_t) L.expert * dw->nb[2] : 0;
+    const char * src =
+        (const char *) dw->data + expert_offset + (size_t) row * dw->nb[1];
+    if (dw->type == GGML_TYPE_F32) {
+        memcpy(dst, src, (size_t) dw->ne[0] * sizeof(float));
+        return;
+    }
+    const ggml_type_traits * tr = ggml_get_type_traits(dw->type);
+    GGML_ASSERT(tr->to_float);
+    tr->to_float(src, dst, dw->ne[0]);
 }
 
 // read a 1-D dense tensor (bias {n} or scale {1}) into an f32 vector; rejects non-host / unreadable tensors
@@ -923,6 +951,112 @@ static void llama_dna_finalize_stats(llama_dna_layer & L) {
     L.n_act     .assign(L.n_ff, 0);
 }
 
+// Pack the sparse IQ3_CXS2 down projection (and the LQ tier + sigma_down
+// when the down ladder is on) from the layer's down tensors. Requires
+// L.mu/down_b/down/down_lq populated; called from finalize_bias and,
+// lazily, at layer creation for calib-loaded predict layers (whose
+// derived sparse-down state is not persisted).
+static void llama_dna_pack_down(llama_dna_layer & L) {
+    if (!L.down || L.down_blocks_per_neuron == 0) {
+        return;
+    }
+    (void) 0;
+    // c0 = down_s * (Wdown @ mu + down_b). The sparse delta projection stores
+    // down_s * Wdown in IQ3_CXS2 blocks, so op_down needs no extra multiply.
+    L.c0.assign(L.n_embd, 0.0f);
+    const size_t padded_n_weights =
+        L.down_blocks_per_neuron * DNA_IQ3_CXS2_WEIGHTS_PER_LINE;
+    L.down_blocks.resize((size_t) L.n_ff * L.down_blocks_per_neuron);
+    L.down_scales.resize((size_t) L.n_ff * 8);
+    const bool pack_lq = L.params->down_ladder && L.down_lq != nullptr;
+    if (pack_lq) {
+        L.down_blocks_lq.resize((size_t) L.n_ff * L.down_blocks_per_neuron);
+        L.down_scales_lq.resize((size_t) L.n_ff * 8);
+        L.down_sigma.assign((size_t) L.n_ff, 0.0f);
+    }
+
+    std::vector<float> rowf(L.n_ff);
+    std::vector<float> rowf_lq(L.n_ff);
+    std::vector<float> rowscaled(L.n_ff);
+    std::vector<ggml_fp16_t> rowh(L.n_ff);
+    std::vector<ggml_fp16_t> rowh_lq(L.n_ff);
+    std::vector<ggml_fp16_t> down_scaled_t((size_t) L.n_ff * L.n_embd);
+    std::vector<ggml_fp16_t> down_scaled_t_lq;
+    if (pack_lq) { down_scaled_t_lq.resize((size_t) L.n_ff * L.n_embd); }
+    for (int64_t j = 0; j < L.n_embd; ++j) {
+        llama_dna_down_row_to_float(L, j, rowf.data());
+        for (int64_t i = 0; i < L.n_ff; ++i) {
+            rowscaled[i] = rowf[i] * L.down_s;
+        }
+        ggml_fp32_to_fp16_row(rowscaled.data(), rowh.data(), L.n_ff);
+        double c = 0.0;
+        const double bj = L.down_b.empty() ? 0.0 : (double) L.down_b[(size_t) j];
+        for (int64_t i = 0; i < L.n_ff; ++i) {
+            down_scaled_t[(size_t) i * L.n_embd + j] = rowh[i];
+            c += (double) rowf[i] * L.mu[i];
+        }
+        L.c0[j] = (float) ((c + bj) * (double) L.down_s);
+        if (pack_lq) {
+            llama_dna_down_lq_row_to_float(L, j, rowf_lq.data());
+            for (int64_t i = 0; i < L.n_ff; ++i) {
+                rowscaled[i] = rowf_lq[i] * L.down_s_lq;
+            }
+            ggml_fp32_to_fp16_row(rowscaled.data(), rowh_lq.data(), L.n_ff);
+            for (int64_t i = 0; i < L.n_ff; ++i) {
+                down_scaled_t_lq[(size_t) i * L.n_embd + j] = rowh_lq[i];
+                const double d = (double) rowf[i] * (double) L.down_s
+                               - (double) rowf_lq[i] * (double) L.down_s_lq;
+                L.down_sigma[(size_t) i] += (float) (d * d);
+            }
+        }
+    }
+    if (pack_lq) {
+        for (int64_t i = 0; i < L.n_ff; ++i) {
+            L.down_sigma[(size_t) i] = sqrtf(L.down_sigma[(size_t) i]);
+        }
+    }
+
+    GGML_ASSERT(L.n_embd <= 0x7fffffff);
+    std::vector<float> quant_row(padded_n_weights, 0.0f);
+    auto pack_tier = [&](const std::vector<ggml_fp16_t> & t,
+                         std::vector<dna_iq3_cxs2_block> & blocks,
+                         std::vector<uint8_t> & scales) {
+        for (int64_t i = 0; i < L.n_ff; ++i) {
+            float * row = quant_row.data();
+            llama_dna_f16_to_f32(
+                t.data() + (size_t) i * L.n_embd,
+                row,
+                (int) L.n_embd);
+            std::fill(row + L.n_embd, row + padded_n_weights, 0.0f);
+            dna_iq3_cxs2_quantize_row(
+                row,
+                padded_n_weights,
+                blocks.data() + (size_t) i * L.down_blocks_per_neuron,
+                scales.data() + (size_t) i * 8);
+        }
+    };
+    pack_tier(down_scaled_t, L.down_blocks, L.down_scales);
+    if (pack_lq) {
+        pack_tier(down_scaled_t_lq, L.down_blocks_lq, L.down_scales_lq);
+    }
+}
+
+// Lazy pack trigger for calib-loaded predict layers (see init note).
+// Pack-once on first route use, serialized per layer by down_pack_mutex
+// (concurrent threads on the same layer must not resize concurrently).
+// Eager packing in update() packed all routed experts single-threaded:
+// minutes of stall + transient anon-RAM blowup.
+static inline void llama_dna_ensure_down_packed(llama_dna_layer & L) {
+    if (!L.params) { return; }
+    if (L.params->down_ladder && L.down && L.down_blocks.empty() &&
+        L.down_blocks_per_neuron > 0 && !L.mu.empty()) {
+        std::lock_guard<std::mutex> lock(L.down_pack_mutex);
+        if (L.down_blocks.empty()) {
+            llama_dna_pack_down(L);
+        }
+    }
+}
+
 static void llama_dna_finalize_bias(llama_dna_layer & L) {
     const int R = LLAMA_DNA_RESERVOIR;
     const int n = (int) std::min<uint32_t>(L.n_tok, R);
@@ -970,7 +1104,7 @@ static void llama_dna_finalize_bias(llama_dna_layer & L) {
         }
     }
 
-    if (L.params->nodown) {
+    if ((L.params->nodown && !L.params->down_ladder) && !L.params->down_ladder) {
         if (L.is_moe) {
             LLAMA_LOG_ERROR("%s: layer %3d expert %d: bias over %u tokens: active = %.1f%%, full down projection (sparse down preparation skipped)\n",
                     __func__, L.il, L.expert, L.n_tok, 100.0*act_frac);
@@ -990,51 +1124,10 @@ static void llama_dna_finalize_bias(llama_dna_layer & L) {
         return;
     }
 
-    // c0 = down_s * (Wdown @ mu + down_b). The sparse delta projection stores
-    // down_s * Wdown in IQ3_CXS2 blocks, so op_down needs no extra multiply.
-    L.c0.assign(L.n_embd, 0.0f);
     L.down_blocks_per_neuron =
         ((size_t) L.n_embd + DNA_IQ3_CXS2_WEIGHTS_PER_LINE - 1) /
         DNA_IQ3_CXS2_WEIGHTS_PER_LINE;
-    const size_t padded_n_weights =
-        L.down_blocks_per_neuron * DNA_IQ3_CXS2_WEIGHTS_PER_LINE;
-    L.down_blocks.resize((size_t) L.n_ff * L.down_blocks_per_neuron);
-    L.down_scales.resize((size_t) L.n_ff * 8);
-
-    std::vector<float> rowf(L.n_ff);
-    std::vector<float> rowscaled(L.n_ff);
-    std::vector<ggml_fp16_t> rowh(L.n_ff);
-    std::vector<ggml_fp16_t> down_scaled_t((size_t) L.n_ff * L.n_embd);
-    for (int64_t j = 0; j < L.n_embd; ++j) {
-        llama_dna_down_row_to_float(L, j, rowf.data());
-        for (int64_t i = 0; i < L.n_ff; ++i) {
-            rowscaled[i] = rowf[i] * L.down_s;
-        }
-        ggml_fp32_to_fp16_row(rowscaled.data(), rowh.data(), L.n_ff);
-        double c = 0.0;
-        const double bj = L.down_b.empty() ? 0.0 : (double) L.down_b[(size_t) j];
-        for (int64_t i = 0; i < L.n_ff; ++i) {
-            down_scaled_t[(size_t) i * L.n_embd + j] = rowh[i];
-            c += (double) rowf[i] * L.mu[i];
-        }
-        L.c0[j] = (float) ((c + bj) * (double) L.down_s);
-    }
-
-    GGML_ASSERT(L.n_embd <= 0x7fffffff);
-    std::vector<float> quant_row(padded_n_weights, 0.0f);
-    for (int64_t i = 0; i < L.n_ff; ++i) {
-        float * row = quant_row.data();
-        llama_dna_f16_to_f32(
-            down_scaled_t.data() + (size_t) i * L.n_embd,
-            row,
-            (int) L.n_embd);
-        std::fill(row + L.n_embd, row + padded_n_weights, 0.0f);
-        dna_iq3_cxs2_quantize_row(
-            row,
-            padded_n_weights,
-            L.down_blocks.data() + (size_t) i * L.down_blocks_per_neuron,
-            L.down_scales.data() + (size_t) i * 8);
-    }
+    llama_dna_pack_down(L);
 
     const size_t down_bytes =
         L.down_blocks.size() * sizeof(dna_iq3_cxs2_block) + L.down_scales.size();
@@ -1144,6 +1237,8 @@ llama_dna_params llama_dna_params::from_env() {
     p.post_w    = llama_dna_env_float("LLAMA_DNP_POST_W", p.post_w);
     p.up_ladder = llama_dna_env_int("LLAMA_DNP_UP_LADDER", p.up_ladder ? 1 : 0) != 0;
     p.up_tol    = llama_dna_env_float("LLAMA_DNP_UP_TOL", p.up_tol);
+    p.down_ladder = llama_dna_env_int("LLAMA_DNP_DOWN_LADDER", p.down_ladder ? 1 : 0) != 0;
+    p.down_tol2   = llama_dna_env_float("LLAMA_DNP_DOWN_TOL2", p.down_tol2);
     if (const char * v = getenv("LLAMA_DNA_PRED"); v && *v) {
         p.set_pred_from_name(v);
     }
@@ -1264,6 +1359,31 @@ void llama_dna_init_layer_traits(llama_dna * self, llama_dna_layer & L) {
 
     // restore persisted calibration (per-layer best-effort; shapes checked)
     self->load_calibration_for(L);
+    // Layers/experts missing from the calib (never routed during the
+    // build run) keep empty mu/med/band. In delta form the route ops
+    // dereference mu unconditionally (h - mu), so default them here:
+    // mu = 0 (delta form then equals raw h through c0 = down_b only),
+    // med/band already sized for DNP-only above; combined predict
+    // layers get zero band (= always active = HQ, the safe default).
+    if (L.mu.empty()) {
+        L.mu.assign((size_t) L.n_ff, 0.0f);
+    }
+    if (L.med_est.empty()) {
+        L.med_est.assign((size_t) L.n_ff, 0.0f);
+        L.band.assign((size_t) L.n_ff, 0.0f);
+    }
+
+    // Step-4: calib-loaded (or DNP-only restored) predict layers have no
+    // packed sparse down (derived state is not persisted). Set the stride
+    // only; the pack itself happens lazily on first route use in
+    // llama_dna_ensure_down_packed() (eager packing of all 10k experts
+    // blew RAM/time at init).
+    if (self->params.down_ladder && L.phase == LLAMA_DNA_PHASE_PREDICT &&
+        L.down_blocks_per_neuron == 0 && L.down && !L.mu.empty()) {
+        L.down_blocks_per_neuron =
+            ((size_t) L.n_embd + DNA_IQ3_CXS2_WEIGHTS_PER_LINE - 1) /
+            DNA_IQ3_CXS2_WEIGHTS_PER_LINE;
+    }
 }
 
 bool llama_dna::layer_can_route(const llama_dna_layer * L) const {
@@ -1359,6 +1479,23 @@ llama_dna_layer * llama_dna::get_layer(int il,
             return reject("MQ gate/up shapes do not match HQ");
         }
     }
+    // Step-4 down ladder: pair the LQ down tensor (same layer/shape rules
+    // as gate/up; rejected only when the ladder is requested).
+    const ggml_tensor * down_lq = nullptr;
+    float down_s_lq = 1.0f;
+    if (params.model_lq && params.down_ladder) {
+        const auto & lq_layer = params.model_lq->layers[il];
+        down_lq = shared ? lq_layer.ffn_down_shexp : lq_layer.ffn_down;
+        if (!llama_dna_row_is_readable(down_lq)) {
+            return reject("LQ down weights are not in plain host memory");
+        }
+        if (down_lq->ne[0] != n_ff || down_lq->ne[1] != n_embd ||
+            down_lq->ne[2] != 1) {
+            return reject("LQ down shapes do not match HQ");
+        }
+        // LQ down scale tensor is absent in current archs (scale 1.0).
+        down_s_lq = 1.0f;
+    }
     if (!params.model_lq) {
         if (n_embd % ggml_blck_size(params.pred_type) != 0) {
             return reject("n_embd is not a multiple of the predictor block size");
@@ -1452,6 +1589,8 @@ llama_dna_layer * llama_dna::get_layer(int il,
     L.up_lq    = up_lq;
     L.gate_mq  = gate_mq;
     L.up_mq    = up_mq;
+    L.down_lq  = down_lq;
+    L.down_s_lq = down_s_lq;
 
     L.gate_b = std::move(gate_b_v);
     L.up_b   = std::move(up_b_v);
@@ -1901,6 +2040,8 @@ uint32_t llama_dna::update() {
             epoch++;
         } else if (L->phase == LLAMA_DNA_PHASE_BIAS && L->n_tok >= params.n_calib) {
             llama_dna_finalize_bias(*L);
+            // Step-4: finalize_bias packed the sparse down (incl. LQ tier
+            // when down_ladder); down_blocks presence selects the path.
             L->phase = LLAMA_DNA_PHASE_PREDICT;
             if (L->is_dnp) {
                 L->active_prev.assign((size_t) L->n_ff, 1);
@@ -2003,6 +2144,23 @@ llama_dna_layer * llama_dna::get_moe_expert(int il, int expert,
             return reject("LQ expert gate/up shapes do not match HQ");
         }
     }
+    // Step-4 down ladder: pair the LQ down_exps tensor.
+    const ggml_tensor * down_lq_w = nullptr;
+    float down_s_lq_w = 1.0f;
+    if (params.model_lq && params.down_ladder) {
+        if (il < 0 || (size_t) il >= params.model_lq->layers.size()) {
+            return reject("LQ layer index out of range");
+        }
+        down_lq_w = params.model_lq->layers[il].ffn_down_exps;
+        if (!llama_dna_row_is_readable(down_lq_w)) {
+            return reject("LQ down_exps weights are not in plain host memory");
+        }
+        if (down_lq_w->ne[0] != n_ff || down_lq_w->ne[1] != n_embd ||
+            down_lq_w->ne[2] != n_expert) {
+            return reject("LQ down_exps shapes do not match HQ");
+        }
+        down_s_lq_w = 1.0f; // no LQ down scale tensor in current archs
+    }
     const ggml_tensor * gate_mq_w = nullptr;
     const ggml_tensor * up_mq_w = nullptr;
     bool gate_up_exps_mq = false;
@@ -2102,6 +2260,8 @@ llama_dna_layer * llama_dna::get_moe_expert(int il, int expert,
     L.gate_mq  = gate_mq_w;
     L.up_mq    = up_mq_w;
     L.gate_up_exps_mq = gate_up_exps_mq;
+    L.down_lq  = down_lq_w;
+    L.down_s_lq = down_s_lq_w;
 
     L.vec_dot_gate    = tr_gate->vec_dot;
     L.vec_dot_up      = tr_up->vec_dot;
@@ -2489,6 +2649,7 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
 
     if (L.is_dnp) {
         GGML_ASSERT(n_tokens == 1);
+        llama_dna_ensure_down_packed(L);
         const float * xr = (const float *) x->data;
         float * out = (float *) dst->data;
 
@@ -2694,12 +2855,12 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
                 }
             }
             if (up_tier == 0) {
-                out[i] = L.mu[(size_t) i];
+                out[i] = (L.params->nodown && !L.params->down_ladder) ? L.mu[(size_t) i] : 0.0f;
                 n_mu++;
                 continue;
             }
             if (!is_active && up_tier == 1 && L.params->dnp_skip_up_lq) {
-                out[i] = L.mu[(size_t) i];
+                out[i] = (L.params->nodown && !L.params->down_ladder) ? L.mu[(size_t) i] : 0.0f;
                 n_mu++;
                 continue;
             }
@@ -2719,7 +2880,7 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
             }
             u *= L.up_s;
             const float h = llama_dna_act(L.act, g) * u;
-            out[i] = L.params->nodown ? h : h - L.mu[(size_t) i];
+            out[i] = (L.params->nodown && !L.params->down_ladder) ? h : h - L.mu[(size_t) i];
             n_active += is_active;
             n_up++;
         }
@@ -2779,7 +2940,7 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
             for (int64_t i = i0; i < i1; ++i) {
                 const float ge = llama_dna_estimate(L, i, xq_pred.data());
                 if (fabsf(ge - L.med_est[i]) < L.band[i]) {
-                    out[i] = L.params->nodown ? L.mu[i] : 0.0f;
+                    out[i] = (L.params->nodown && !L.params->down_ladder) ? L.mu[i] : 0.0f;
                     continue;
                 }
                 float g, u;
@@ -2794,7 +2955,7 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
                 }
                 u *= L.up_s;
                 const float h = llama_dna_act(L.act, g) * u;
-                out[i] = L.params->nodown ? h : h - L.mu[i];
+                out[i] = (L.params->nodown && !L.params->down_ladder) ? h : h - L.mu[i];
                 n_act++;
             }
             continue;
@@ -2806,7 +2967,7 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
         for (int64_t i = i0; i < i1; ++i) {
             const float ge = llama_dna_estimate(L, i, xq_pred.data());
             if (fabsf(ge - L.med_est[i]) < L.band[i]) {
-                out[i] = L.params->nodown ? L.mu[i] : 0.0f;
+                out[i] = (L.params->nodown && !L.params->down_ladder) ? L.mu[i] : 0.0f;
                 continue;
             }
             const size_t output_row = (size_t) (i - i0);
@@ -2868,7 +3029,7 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
             }
             u *= L.up_s;
             const float h = llama_dna_act(L.act, g) * u;
-            out[i] = L.params->nodown ? h : h - L.mu[i];
+            out[i] = (L.params->nodown && !L.params->down_ladder) ? h : h - L.mu[i];
             n_act++;
         }
     }
@@ -2886,6 +3047,13 @@ void llama_dna::op_route(ggml_tensor * dst, int ith, int nth, void * userdata) {
 
 void llama_dna::op_down(ggml_tensor * dst, int ith, int nth, void * userdata) {
     llama_dna_layer & L = *(llama_dna_layer *) userdata;
+    if (L.c0.empty() || L.down_blocks.empty()) {
+        // sparse down not packed for this layer (e.g. calib-loaded
+        // predictor without the ladder pack): emit zeros rather than
+        // dereferencing empty buffers.
+        memset(dst->data, 0, ggml_nbytes(dst));
+        return;
+    }
 
     const ggml_tensor * delta = dst->src[0];
 
@@ -2911,6 +3079,45 @@ void llama_dna::op_down(ggml_tensor * dst, int ith, int nth, void * userdata) {
         float       * y = (float *) ((char *) dst->data + t*dst->nb[1]);
 
         active_neurons.clear();
+        if (L.params->down_ladder && !L.down_blocks_lq.empty()) {
+            // tier partition: HQ iff |delta| * sigma_down,i > tol2
+            thread_local std::vector<dna_iq3_cxs2_active_neuron> lq_neurons;
+            lq_neurons.clear();
+            for (int64_t i = 0; i < L.n_ff; ++i) {
+                if (d[i] == 0.0f) { continue; }
+                const double score = fabs((double) d[i]) * (double) L.down_sigma[(size_t) i];
+                if (score <= (double) L.params->down_tol2) {
+                    lq_neurons.push_back({ (int32_t) i, d[i] });
+                } else {
+                    active_neurons.push_back({ (int32_t) i, d[i] });
+                }
+            }
+            for (size_t tile = tile_0; tile < tile_1; ++tile) {
+                const size_t j_offset = tile * DNA_IQ3_CXS2_WEIGHTS_PER_LINE;
+                const size_t j_count = std::min((size_t) DNA_IQ3_CXS2_WEIGHTS_PER_LINE,
+                                                (size_t) L.n_embd - j_offset);
+                const size_t n_subblocks = (j_count + DNA_IQ3_CXS2_WEIGHTS_PER_SUBBLOCK - 1) /
+                                           DNA_IQ3_CXS2_WEIGHTS_PER_SUBBLOCK;
+                memcpy(tile_accum, L.c0.data() + j_offset, j_count * sizeof(float));
+                std::fill(tile_accum + j_count, tile_accum + DNA_IQ3_CXS2_WEIGHTS_PER_LINE, 0.0f);
+#if defined(LLAMA_DNA_X86)
+                if (g_x86_fast) {
+                    dna_iq3_cxs2_down_tile_accum_avx2(tile_accum, active_neurons.data(), active_neurons.size(),
+                        tile, L.down_blocks_per_neuron, L.down_blocks.data(), L.down_scales.data(), n_subblocks);
+                    dna_iq3_cxs2_down_tile_accum_avx2(tile_accum, lq_neurons.data(), lq_neurons.size(),
+                        tile, L.down_blocks_per_neuron, L.down_blocks_lq.data(), L.down_scales_lq.data(), n_subblocks);
+                } else
+#endif
+                {
+                    dna_iq3_cxs2_down_tile_accum(tile_accum, active_neurons.data(), active_neurons.size(),
+                        tile, L.down_blocks_per_neuron, L.down_blocks.data(), L.down_scales.data(), n_subblocks);
+                    dna_iq3_cxs2_down_tile_accum(tile_accum, lq_neurons.data(), lq_neurons.size(),
+                        tile, L.down_blocks_per_neuron, L.down_blocks_lq.data(), L.down_scales_lq.data(), n_subblocks);
+                }
+                memcpy(y + j_offset, tile_accum, j_count * sizeof(float));
+            }
+            continue;
+        }
         for (int64_t i = 0; i < L.n_ff; ++i) {
             if (d[i] != 0.0f) {
                 active_neurons.push_back({
@@ -3090,6 +3297,7 @@ void llama_dna::op_expert_route(ggml_tensor * dst, int ith, int nth, void * user
             const float * xr = (const float *) ((const char *) x->data + t*x->nb[1]);
             if (L->is_dnp) {
                 GGML_ASSERT(n_tokens == 1);
+                llama_dna_ensure_down_packed(*L);
                 dnp_xq.size = 0;
                 const void * xq_gate_hq = dnp_xq.get(L->vdt_gate, L->from_float_gate, xr, L->n_embd);
                 const void * xq_gate_lq = dnp_xq.get(L->vdt_gate_lq, L->from_float_gate_lq, xr, L->n_embd);
@@ -3256,12 +3464,12 @@ void llama_dna::op_expert_route(ggml_tensor * dst, int ith, int nth, void * user
                         }
                     }
                     if (up_tier == 0) {
-                        out[i] = L->mu[(size_t) i];
+                        out[i] = (L->params->nodown && !L->params->down_ladder) ? L->mu[(size_t) i] : 0.0f;
                         n_mu++;
                         continue;
                     }
                     if (!is_active && up_tier == 1 && L->params->dnp_skip_up_lq) {
-                        out[i] = L->mu[(size_t) i];
+                        out[i] = (L->params->nodown && !L->params->down_ladder) ? L->mu[(size_t) i] : 0.0f;
                         n_mu++;
                         continue;
                     }
@@ -3282,7 +3490,7 @@ void llama_dna::op_expert_route(ggml_tensor * dst, int ith, int nth, void * user
                     }
                     u *= L->up_s;
                     const float h = llama_dna_act(L->act, g) * u;
-                    out[i] = L->params->nodown ? h : h - L->mu[(size_t) i];
+                    out[i] = (L->params->nodown && !L->params->down_ladder) ? h : h - L->mu[(size_t) i];
                     n_active += is_active;
                     n_up++;
                 }
@@ -3316,7 +3524,7 @@ void llama_dna::op_expert_route(ggml_tensor * dst, int ith, int nth, void * user
             for (int64_t i = 0; i < n_ff; ++i) {
                 const float ge = llama_dna_estimate(*L, i, xq_pred.data());
                 if (fabsf(ge - L->med_est[i]) < L->band[i]) {
-                    out[i] = L->params->nodown ? L->mu[i] : 0.0f;
+                    out[i] = (L->params->nodown && !L->params->down_ladder) ? L->mu[i] : 0.0f;
                     continue;
                 }
                 float g, u;
@@ -3326,7 +3534,7 @@ void llama_dna::op_expert_route(ggml_tensor * dst, int ith, int nth, void * user
                 L->vec_dot_gate((int) L->n_embd, &g, 0, grow, 0, xq_gate.data(), 0, 1);
                 L->vec_dot_up  ((int) L->n_embd, &u, 0, urow, 0, xq_u,           0, 1);
                 const float h = llama_dna_act(L->act, g) * u;
-                out[i] = L->params->nodown ? h : h - L->mu[i];
+                out[i] = (L->params->nodown && !L->params->down_ladder) ? h : h - L->mu[i];
                 n_active++;
             }
             L->pred_tok.fetch_add(1, std::memory_order_relaxed);
@@ -3364,6 +3572,9 @@ void llama_dna::op_expert_down(ggml_tensor * dst, int ith, int nth, void * userd
 
     thread_local std::vector<std::vector<dna_iq3_cxs2_active_neuron>> active_by_slot;
     active_by_slot.resize((size_t) n_slots);
+    thread_local std::vector<std::vector<dna_iq3_cxs2_active_neuron>> active_by_slot_lq;
+    active_by_slot_lq.resize((size_t) n_slots);
+    for (auto & v : active_by_slot_lq) { v.clear(); }
     alignas(64) float tile_accum[DNA_IQ3_CXS2_WEIGHTS_PER_LINE];
 
     for (int64_t t = 0; t < n_tokens; ++t) {
@@ -3379,8 +3590,8 @@ void llama_dna::op_expert_down(ggml_tensor * dst, int ith, int nth, void * userd
                 continue;
             }
             llama_dna_layer * L = M.experts[e];
-            if (!L) {
-                continue;
+            if (!L || L->c0.empty() || L->down_blocks.empty()) {
+                continue; // unpacked sparse down (see op_down guard)
             }
 
             const float weight = ((const float *) weights->data)[
@@ -3394,6 +3605,23 @@ void llama_dna::op_expert_down(ggml_tensor * dst, int ith, int nth, void * userd
                         weight * d[i],
                     });
                 }
+            }
+            // Step-4: split into HQ/LQ tiers when the ladder is packed.
+            if (L->params->down_ladder && !L->down_blocks_lq.empty()) {
+                auto & lq_active = active_by_slot_lq[s];
+                lq_active.clear();
+                size_t w = 0;
+                for (size_t r = 0; r < active.size(); ++r) {
+                    const int32_t idx = active[r].index;
+                    const float aval = active[r].activation; // weight * delta
+                    const double score = fabs((double) aval) * (double) L->down_sigma[(size_t) idx];
+                    if (score <= (double) L->params->down_tol2) {
+                        lq_active.push_back(active[r]);
+                    } else {
+                        active[w++] = active[r];
+                    }
+                }
+                active.resize(w);
             }
             if (ith == 0 && L->params->measure) {
                 L->meas_mlp_down.fetch_add(
@@ -3443,6 +3671,17 @@ void llama_dna::op_expert_down(ggml_tensor * dst, int ith, int nth, void * userd
                         L->down_blocks.data(),
                         L->down_scales.data(),
                         n_subblocks);
+                    if (!active_by_slot_lq[s].empty()) {
+                        dna_iq3_cxs2_down_tile_accum_avx2(
+                            tile_accum,
+                            active_by_slot_lq[s].data(),
+                            active_by_slot_lq[s].size(),
+                            tile,
+                            L->down_blocks_per_neuron,
+                            L->down_blocks_lq.data(),
+                            L->down_scales_lq.data(),
+                            n_subblocks);
+                    }
                 } else
 #endif
                 {
@@ -3455,6 +3694,17 @@ void llama_dna::op_expert_down(ggml_tensor * dst, int ith, int nth, void * userd
                         L->down_blocks.data(),
                         L->down_scales.data(),
                         n_subblocks);
+                    if (!active_by_slot_lq[s].empty()) {
+                        dna_iq3_cxs2_down_tile_accum(
+                            tile_accum,
+                            active_by_slot_lq[s].data(),
+                            active_by_slot_lq[s].size(),
+                            tile,
+                            L->down_blocks_per_neuron,
+                            L->down_blocks_lq.data(),
+                            L->down_scales_lq.data(),
+                            n_subblocks);
+                    }
                 }
             }
 

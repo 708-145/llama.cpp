@@ -115,6 +115,8 @@ struct llama_dna_params {
     float       post_w    = 1.4f;  // LLAMA_DNP_POST_W: sigma widening factor for heavy tails (ablate=7)
     bool        up_ladder = false; // LLAMA_DNP_UP_LADDER: three-way up tier choice for inactive neurons (mu/LQ/HQ)
     float       up_tol    = 0.0f;  // LLAMA_DNP_UP_TOL: max expected |delta h| RMS to accept a cheaper up tier (0 = ladder off)
+    bool        down_ladder = false; // LLAMA_DNP_DOWN_LADDER: transposed dual-pack down; HQ iff |delta|*sigma_down > tol2 (see below)
+    float       down_tol2   = 0.0f;  // LLAMA_DNP_DOWN_TOL2: accept LQ down iff |delta|*sigma_down,i <= tol2 (0 = all HQ)
     uint32_t dnp_wait     = 1;     // DNP-only HQ-first latch: consecutive inactive tokens before LQ
     float    thresh     = 0.5f;  // dead zone half-width, in units of mean |g~| or per-neuron std (see zmode)
     uint32_t n_calib    = 256;   // calibration tokens per phase (calibration runs on the first tokens of inference)
@@ -128,7 +130,7 @@ struct llama_dna_params {
     enum llama_dna_pred_kind pred_kind = LLAMA_DNA_PRED_QUANT;
     enum ggml_type           pred_type = GGML_TYPE_IQ4_XS; // quant predictor type
 
-    // env: LLAMA_DNA_T, LLAMA_DNA_CALIB, LLAMA_DNA_MIN_ACTIVE, LLAMA_DNA_ZMODE, LLAMA_DNA_MAX_BATCH, LLAMA_DNA_VERBOSE, LLAMA_DNA_PRED, LLAMA_DNP_SKIP_UP_LQ, LLAMA_DNP_T, LLAMA_DNP_WAIT, LLAMA_DNP_R, LLAMA_DNP_CALIB_SAVE, LLAMA_DNP_CALIB_LOAD, LLAMA_DNP_ABLATE, LLAMA_DNP_BORDER_LO, LLAMA_DNP_BORDER_HI, LLAMA_DNP_POST_Z, LLAMA_DNP_POST_W, LLAMA_DNP_UP_LADDER, LLAMA_DNP_UP_TOL
+    // env: LLAMA_DNA_T, LLAMA_DNA_CALIB, LLAMA_DNA_MIN_ACTIVE, LLAMA_DNA_ZMODE, LLAMA_DNA_MAX_BATCH, LLAMA_DNA_VERBOSE, LLAMA_DNA_PRED, LLAMA_DNP_SKIP_UP_LQ, LLAMA_DNP_T, LLAMA_DNP_WAIT, LLAMA_DNP_R, LLAMA_DNP_CALIB_SAVE, LLAMA_DNP_CALIB_LOAD, LLAMA_DNP_ABLATE, LLAMA_DNP_BORDER_LO, LLAMA_DNP_BORDER_HI, LLAMA_DNP_POST_Z, LLAMA_DNP_POST_W, LLAMA_DNP_UP_LADDER, LLAMA_DNP_UP_TOL, LLAMA_DNP_DOWN_LADDER, LLAMA_DNP_DOWN_TOL2
     static llama_dna_params from_env();
 
     // select the predictor by name (ggml type name); throws std::runtime_error on unknown names
@@ -200,6 +202,9 @@ public:
     static void op_observe(ggml_tensor * dst, int ith, int nth, void * userdata); // src: x, gate out, up out
     static void op_route  (ggml_tensor * dst, int ith, int nth, void * userdata); // src: x, gate w, up w -> delta [n_ff, n_tokens]
     static void op_down   (ggml_tensor * dst, int ith, int nth, void * userdata); // src: delta -> y [n_embd, n_tokens]
+    // effective nodown (dense HQ down): true when the sparse transposed
+    // down path is not in use; the down ladder forces the sparse path.
+    bool use_nodown() const { return params.nodown && !params.down_ladder; }
 
     void print_stats() const;
     void print_turn_stats() const;

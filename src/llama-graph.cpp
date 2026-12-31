@@ -2291,9 +2291,9 @@ ggml_tensor * llm_graph_context::build_ffn(
         }
         ggml_tensor * args[3] = { cur, gate, up };
         cur = ggml_custom_4d(ctx0, GGML_TYPE_F32, gate->ne[1], cur->ne[1], 1, 1, args, 3, llama_dna::op_route, GGML_N_TASKS_MAX, dna_layer);
-        cb(cur, dna->params.nodown ? "dna_hidden" : "dna_delta", il);
+        cb(cur, dna->use_nodown() ? "dna_hidden" : "dna_delta", il);
 
-        if (dna->params.nodown) {
+        if (dna->use_nodown()) {
             cur = build_lora_mm(down, cur);
             cb(cur, "ffn_down", il);
             if (down_b) {
@@ -2948,7 +2948,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ggml_tensor * delta = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_ff_exp, n_expert_used, n_tokens, 1,
                 args_route, 4,
                 llama_dna::op_expert_route, GGML_N_TASKS_MAX, dna_moe);
-        if (dna->params.nodown) {
+        if (dna->use_nodown()) {
             cb(delta, "dna_expert_hidden", il);
             experts = build_lora_mm_id(down_exps, delta, selected_experts, nullptr, true, il);
             cb(experts, "ffn_moe_down", il);
@@ -2994,7 +2994,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(experts, "ffn_moe_post_exp_norm", il);
     }
 
-    if ((!dna_moe_predict || dna->params.nodown) && !weight_before_ffn) {
+    if ((!dna_moe_predict || dna->use_nodown()) && !weight_before_ffn) {
         experts = ggml_mul(ctx0, experts, weights);
         cb(experts, "ffn_moe_weighted", il);
     }
@@ -3003,7 +3003,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // The sparse DNA down op already returns the router-weighted sum with c0
     // folded in. It has no expert-slot dimension, unlike the regular down matmul.
-    if (dna_moe_predict && !dna->params.nodown) {
+    if (dna_moe_predict && !dna->use_nodown()) {
         cb(experts, "ffn_moe_out", il);
         return experts;
     }
